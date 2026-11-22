@@ -20,14 +20,15 @@ p { font-size: 30px; line-height: 1.32; margin: 30px 0 0; font-weight: 600; }
 p b { color: #7ff0d3; font-weight: 800; }
 .url { position: absolute; right: 26px; bottom: 20px; font-family: 'A'; font-size: 18px; font-weight: 700; color: rgb(255 255 255 / 0.82); text-shadow: 0 1px 6px rgb(0 0 0 / 0.7); }
 </style></head><body><div class="bg"></div><div class="fade"></div>
-<div class="text"><img src="data:image/png;base64,${b64('public/logo.png')}"><p>A cozy-but-real sim of the AI boom, <b>in 3D</b>. Build power, chips and compute — and climb the Kardashev scale.</p></div>
-<div class="url">thekardashevproject.netlify.app</div></body></html>`;
+<div class="text"><img src="data:image/png;base64,${b64('public/logo.png')}"><p>A cozy-but-real sim of the AI boom. From a garage in 2027 <b>to Type I</b>.</p></div>
+<div class="url">Coming soon to Steam · Windows · macOS · Linux</div></body></html>`;
 const browser = await chromium.launch({ executablePath: process.env.CHROME ?? '/usr/bin/google-chrome-stable', args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 if (process.argv[2] === 'globe') {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   await page.goto(process.argv[3] ?? 'http://127.0.0.1:5317/');
+  await page.evaluate(() => document.getElementById('globe')?.scrollIntoView({ block: 'center' }));
   await page.waitForFunction(() => document.getElementById('globe')?.classList.contains('ready'), null, { timeout: 120000 });
-  await page.addStyleTag({ content: 'html, body.landing { background: transparent !important; } .hero-globe .glow, .globe-shade, .kbadge { display: none !important; } #globe { width: 540px !important; transition: none !important; }' });
+  await page.addStyleTag({ content: 'html, body.landing { background: transparent !important; } .globe-glow, .globe-shade, .globe-note, .nav { display: none !important; } .scale-card { background: none !important; border: 0 !important; } #globe { width: 540px !important; transition: none !important; }' });
   await page.waitForTimeout(1500);
   await page.locator('#globe').screenshot({ path: path.join(root, 'public/globe.png'), omitBackground: true });
   await browser.close();

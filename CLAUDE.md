@@ -370,17 +370,22 @@ src/
                   HowToPlay (the handbook: content/howToPlay.ts; menu item, dock ? button, ? / F1, `game.openHowTo(topic)`)
     Tutorial.tsx  spotlight + Bit bubble; Overlays.tsx: FPS, update toast, decision pill, confirm, the graphics-card
                   dialog (`GpuNotice`: the restart question, the 20-second trial, a trial that was undone)
-  landing/    website script + css: the hero (the 3D logo and the game's own globe: `globe3d.ts`, earth.ts on the
-              coarse map, baked once the page is idle, fading in over a CSS dark planet; without WebGL a still,
-              public/globe.png), then glass panels on a starfield: sticky nav, a bento of pillars, one row per act, a
-              screenshot gallery with a lightbox, the K-scale bar, one download card per system filled from the latest
-              GitHub release (the visitor's system lit, the hero button going straight to it), a compact What's New.
-              There is no Play button: the game is not on the website. Shots are renders saved as 1600×900 WebP in
-              public/screenshots/, shot in Chrome on the real GPU at the High preset by freezing menu-tour shots
-              (`game.tour`: index − 1, `nextShot`, `running = false`) or `makeDioramaScene` + `aim`; the gallery's 2-wide
-              shots need their order kept (see the comment in landing.css). The OG card and the still globe:
-              `tools/og3d.mjs`. public/sw.js + the redirects in netlify.toml retire the old web game for browsers that
-              had it installed (the worker deletes the old caches and unregisters itself): keep both for a good while
+  landing/    the website (v1.0 redesign for Steam, 2026-11-22; its own CSS, not the game's base.css): a hero reel
+              recorded from the game (public/media/reel.mp4 + reel-720.mp4 for small screens, captions cued in
+              main.ts `REEL`; the poster public/screenshots/hero.webp; a still with reduced motion or data saver), the
+              pitch, a bento, the five acts (each with its era's colour: the nav's K read-out climbs 0.7290 → 1.0000
+              and `body[data-era]` moves the accent as they scroll past; a rail beside them from 1500 px), the five
+              interface looks in tabs, a gallery (two 2×2 shots + seven: keep the count so the grid has no holes), the
+              K scale with the game's own globe (`globe3d.ts`, baked when the section is near; without WebGL
+              public/globe.png), extras, the three latest CHANGELOG releases, the closer. **Steam only, no downloads**
+              (the user, 2026-11-22): every button reads `STEAM_APP_ID` in `landing/steam.ts`: empty = "Coming soon
+              to Steam" badges; set = "Wishlist on Steam" links and Steam's widget in the closer. Every picture is a
+              still from `tools/trailer/capture.mjs all --still` (4K PNGs) saved as 1920 + 960 (`-sm`) WebP; the reel
+              is the same tool's clips (`--fps 30`) cut with ffmpeg xfades and two-pass encoded to ~6.7 / 3.2 MB.
+              public/media/ is kept out of the app's build (`NOT_IN_APP` in vite.config.ts). The OG card:
+              `tools/og3d.mjs` (from art3d/site/og-source.png); the still globe was taken on the GPU Chrome (og3d's
+              software-rendered `globe` mode came out blank). public/sw.js + the redirects in netlify.toml retire the
+              old web game for browsers that had it installed: keep both for a good while
   platform/   platform.ts: the desktop shell (quit, fullscreen, in-app updates, opening links, saving files); a plain
               browser tab in dev falls through to downloads and document fullscreen. Files (`saveImage`,
               `saveTextFile` → a `Saved` path, `savedNote` for the message): the desktop app writes them itself
@@ -702,8 +707,8 @@ Electron/Steamworks wrapper if Tauri can't do the overlay). Later: Type II as an
   crash-undo are the safety net). A distro whose own WebKitGTK is as old as the bundled one stays slow on the
   stronger card: the trial says so. Test builds must match what ships: v0.13.0's switch was only tried in a debug
   build on the system's engine, and the user found it slower in the real app.
-- The website's other fifteen screenshots show no interface, so they are current; `ui-campus.webp` was re-shot for
-  v0.13. The marketing kit (`~/Videos/The Kardashev Project - Marketing`: trailer, teaser, vertical cuts, shorts,
+- The website's pictures and hero reel were all re-shot from v1.0.0 on 2026-11-22 (the older ones predated the feet
+  fix and the realism pass). The marketing kit (`~/Videos/The Kardashev Project - Marketing`: trailer, teaser, vertical cuts, shorts,
   stills, key art, post copy) was first made from v0.13.2 on 2026-11-11; `tools/trailer/` re-makes it (README there).
   Its music was written again on 2026-11-16 from the v0.15.4 soundtrack (the Type I medley cut to the picture, a
   genre per act: `tools/trailer/score/pieces.ts`), and on 2026-11-17 the whole kit was recorded again from v0.15.4

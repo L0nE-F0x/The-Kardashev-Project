@@ -44,7 +44,7 @@ const SITE = process.env.KP_TARGET === 'site';
 const OUT = SITE ? 'dist-site' : 'dist';
 /** public/ files the website doesn't serve, and the ones the app doesn't carry. */
 const NOT_ON_SITE = ['3d', 'audio'];
-const NOT_IN_APP = ['screenshots', 'og-image.png', 'globe.png', 'robots.txt', 'sitemap.xml', 'sw.js'];
+const NOT_IN_APP = ['screenshots', 'media', 'og-image.png', 'globe.png', 'robots.txt', 'sitemap.xml', 'sw.js'];
 
 function pruneOutput(): Plugin {
   return {
