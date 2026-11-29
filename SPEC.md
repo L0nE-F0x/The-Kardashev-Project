@@ -3076,3 +3076,92 @@ suggested choice, 2088–2092 for one who takes the last, 2082–2091 at random.
   (a caretaker term is the worst outcome: by design since §22); Hard's Act I punishes a plan that buys 8,000 chips
   on day one (the search finds plans that finish; the tutorial's order now fits the cash).
 - Balance: untouched on purpose, as above. The known numbers (§22, CLAUDE.md) stand.
+
+
+## 41. Plan: the first expansion, Act VI "Sunward" (2026-11-29, a plan with open questions, NOT built)
+
+The user's brief: the first paid expansion, three to six months after 1.0 if the Steam launch goes well, and "the next
+step up the Kardashev scale". Sketched in one session; the user answered three questions and will come back to it
+later in the week to go deeper. Nothing in the code yet: 1.0 stays frozen. "Sunward" is a working title.
+
+### Decided (the user, 2026-11-29)
+| Topic | Decision |
+|---|---|
+| Size | **One big act** (Act VI), full-size like Acts IV–V. Type III is for a later expansion |
+| Aliens | **Kept out of this expansion**, but "they will eventually arrive": a later expansion. Act VI ends on the silence |
+| The new role | **Constitutions under light-lag** ("that sounds freaking epic"): rules that run themselves across the solar system, instead of orders |
+
+### The rung
+- Sagan's formula: **Type II = K 2.00 = 10²⁶ W**, about 26% of the Sun's 3.8×10²⁶ W (a whole Sun is K ≈ 2.06). Type I is
+  10¹⁶ W, so the act climbs ten orders of magnitude, a whole unit of K: each 0.1 is ten times the last, so the meter
+  moves more visibly than in any act before.
+- Only self-replication gets there: ~33 doublings. With Act V's foundries doubling every 1–3 years a good run reaches
+  Type II around **2140–2170**. The score stays the year.
+
+### The player's role and the walls
+| Act | You are | The wall |
+|---|---|---|
+| I–II | A company | Money, power, supply |
+| III | A steward | Politics |
+| IV–V | A planet's operator | Heat on Earth |
+| **VI** | **Steward of a civilisation across the solar system** | **The speed of light, the mass of a planet, who gets the sunlight** |
+
+- **Light-lag (the new mechanic):** Mercury is minutes away, Saturn over an hour. An order reaches a far place late,
+  and in between the local governors (AIs or people) act on their own: Act IV's AI provinces grown into colonies that
+  drift from what was asked. The new automation tier is **constitutions**: you write rules that propagate at light
+  speed and run themselves; what you govern is how far each place may drift and what it may decide alone.
+- **Taking a planet apart:** the opening decision is the Mercury question: dismantle it (fast, irreversible,
+  contested) or build from asteroids only (slower, keeps the planet). Reads `system.next` from the save ('swarm' or
+  'rest' at Type I), so the two choices start in different places.
+- **Earth's light:** a thickening swarm must not shade Earth: keep a corridor clear, or turn the shade into a tool (a
+  sunshade at L1 against warming). Act V's garden ↔ forge carries on.
+- **The minds become the majority:** Matrioshka layers (nested shells of compute, the outer ones running cold: more
+  compute per watt) mean minds outnumber people. K counts power; the minds care about compute and temperature: a
+  tension to play. **Bit's fate** from Act V (`bitFate`: co-steward / free / leash) changes the act: Bit as partner, as a
+  polity of its own, or as resentment to manage.
+
+### A possible shape (five stages, like Acts IV–V)
+0. **The Mercury Question:** the opening decisions (Mercury, a Light Charter: who owns sunlight, the growth dial
+   carried over).
+1. **Disassembly** (K 1.0 → 1.2): mass drivers on Mercury, foundries in its orbit; the swarm grows from Act V's twelve
+   segments to thousands of rings.
+2. **The Lag** (→ 1.5): settlements on Mars, Ceres, the Jovian moons and Titan, governed across light-hours; drift
+   and secession risk.
+3. **The Brain** (→ 1.8): the compute shells, personhood politics, minds against people for the power.
+4. **Finale, "Eclipse"**, three fronts like every finale: **The Shade** (Earth's light and climate as the last rings
+   close), **The Drift** (the outer colonies and the mind-polities pulling away), **The Cascade** (a collision chain in
+   the swarm: Kessler syndrome at solar-system scale).
+5. **K 2.0000:** the last climb stops on the number; the first seed probes leave for the nearest stars; the cliffhanger
+   is the Fermi question ("so where is everyone?"), pointing at Type III and, later, the aliens.
+
+### Presentation
+- **The solar-system view becomes the main map**, as the globe was for Acts I–IV; Earth is one place among many.
+- New places: Mercury's open pits and mass drivers, a Mars city, the Ceres yards, a base under Europa's ice, Titan,
+  inside a compute shell, a swarm collector up close.
+- **A sixth interface look:** Type I's is "nothing but light"; Act VI's could be the swarm itself: panels that
+  assemble from thousands of points.
+- **A sixth genre for the soundtrack:** suggested a fugue or choral minimalism (interlocking voices for a civilisation
+  of interlocking minds).
+
+### Shipping and under the hood
+- **Steam DLC:** the code ships in the base game; Act VI unlocks when Steam says the player owns the DLC (Steamworks
+  through Electron). A free base-game update the same day (it brings lapsed players back to the store page).
+- **"Start at Act VI"** in New Company: a ready-made ~2100 world for buyers who haven't finished the campaign.
+- The usual pattern: new state null before Act VI, hooks that act only when it exists, so Acts I–V stay byte-identical
+  and old saves keep working. The §20 hooks it starts from: `system.mercury`, `system.next`, `system.seat`,
+  `mindsMood`, `bitFate`, `planet.bitBond`, `lifeExp`, `escape`, `treated`, `spacePop`, `settlement`.
+- **Before the Steam launch (the one time-sensitive part):** players' saves start piling up at 1.0, and what a 1.0 save
+  doesn't store is lost to Act VI (a migration can only guess). Check the save against this plan: which big decisions
+  are kept, how the Thermal Line ended, each settlement's state, what Bit and the Minds agreed.
+
+### Open questions (for the user's deeper pass)
+- How constitutions play, minute to minute: what a rule looks like, how many, how drift shows on the map, what a
+  colony that drifts too far does.
+- What the player touches between jumps: Act V mixes hands-on stages with era jumps; is Act VI the same, or more
+  hands-on given the new mechanic?
+- The Mercury question's weight: is "keep Mercury" a real path to Type II, or the hard mode?
+- Who the player is by 2100 (the founder isn't aged in the sim today; longevity could keep them, or an heir takes over).
+- Whether colonies can actually secede (a loss of K and territory) or only strain.
+- The finale's third front: The Cascade, or something else.
+- The sixth look and the sixth genre: concept pictures and sketches before anything is built.
+- The DLC's price and whether "Start at Act VI" needs the base game finished.
