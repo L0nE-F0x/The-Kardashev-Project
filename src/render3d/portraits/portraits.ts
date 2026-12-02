@@ -4,7 +4,7 @@
  *   looks.ts     who everyone is (data only; the tests and the sim may import it)
  *   bust.ts      a person from a `Look`: head.ts (skull, face, moods), hair.ts, dress.ts, backdrop.ts
  *   bit.ts       Bit's six bodies · avatars.ts: the four AIs that are not people
- *   studio.ts    the one small WebGL renderer the portraits own, made on first use
+ *   studio.ts    the one small WebGPURenderer (with WebGL2 fallback) the portraits own, initialized once
  *
  * The functions here are called while a panel renders and their result goes straight into `<img src>`. They answer
  * at once, always: a portrait already made comes from memory; a new one is rendered on the spot and read back as a
@@ -23,7 +23,7 @@ import { bitShot } from './bit';
 import { personShot } from './bust';
 import { bitModel, ceoLook, governorLook, isAvatar, lookAt, type BitFamily, type Look, type PortraitAge } from './looks';
 import { hexOf, type Shot } from './parts';
-import { shoot } from './studio';
+import { initStudio, shoot, studioReady } from './studio';
 
 export { CEO_IDS, type CeoId, type PortraitAge } from './looks';
 
@@ -45,7 +45,31 @@ let budget = 16;
 let spent = 0;
 let fresh = true;
 let timer: ReturnType<typeof setTimeout> | null = null;
+let studioState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle';
+let studioInit: Promise<boolean> | null = null;
 const now = () => performance.now();
+
+function ensureStudio(): Promise<boolean> {
+  if (studioReady()) {
+    studioState = 'ready';
+    return Promise.resolve(true);
+  }
+  if (studioState === 'failed') return Promise.resolve(false);
+  if (!studioInit) {
+    studioState = 'loading';
+    studioInit = initStudio().then((ok) => {
+      studioInit = null;
+      studioState = ok ? 'ready' : 'failed';
+      if (!ok) {
+        waiting.clear();
+      } else if (waiting.size && timer === null) {
+        timer = setTimeout(develop, 0);
+      }
+      return ok;
+    });
+  }
+  return studioInit;
+}
 
 /** The look's backdrop as a picture a few bytes long (unique per key, so the `<img>`s showing it can be found again). */
 function standInFor(key: string, [dark, light]: Tones): string {
@@ -59,6 +83,15 @@ function picture(key: string, make: () => Shot, tones: () => Tones): string {
   if (typeof document === 'undefined') return '';
   const queued = waiting.get(key);
   if (queued) return queued.standIn;
+  if (studioState === 'idle' && studioReady()) studioState = 'ready';
+  if (studioState === 'failed') return standInFor(key, tones());
+  if (studioState !== 'ready') {
+    const standIn = standInFor(key, tones());
+    waiting.set(key, { make, standIn });
+    void ensureStudio();
+    return standIn;
+  }
+  if (!studioReady()) return standInFor(key, tones());
   if (spent < budget) {
     // the budget is per pass: it comes back as soon as the code that is rendering now has returned
     if (fresh) {
@@ -72,7 +105,7 @@ function picture(key: string, make: () => Shot, tones: () => Tones): string {
       cache.set(key, url);
       return url;
     }
-    // nothing to render with just now (WebGL off, the context lost for a moment): the backdrop, and try again next time
+    // nothing to render with just now (device/context lost for a moment): the backdrop, and try again next time
     return standInFor(key, tones());
   }
   const standIn = standInFor(key, tones());
@@ -84,6 +117,7 @@ function picture(key: string, make: () => Shot, tones: () => Tones): string {
 /** Render waiting faces for a few milliseconds, hand each to the `<img>`s showing its stand-in, and come back for the rest. */
 function develop() {
   timer = null;
+  if (!studioReady()) return;
   const t = now();
   for (const [key, job] of waiting) {
     waiting.delete(key);
@@ -140,19 +174,31 @@ export function governorPortraitUrl(region: string, mood: Mood = 'neutral'): str
 }
 
 /**
- * Open the studio and compile its shaders now (about half a second, once; nothing is kept). Not called by anything
- * yet: the first portrait asked for pays this otherwise. Worth calling where a pause does not show, such as behind
- * the loading screen.
+ * Open the studio asynchronously and compile its shaders now (nothing is kept), then flush any portraits queued
+ * while the studio was initializing. Safe to `await` behind the loading screen or call fire-and-forget.
  */
-export function warmPortraits() {
+export async function warmPortraits(): Promise<void> {
   if (typeof document === 'undefined') return;
+  const ok = await ensureStudio();
+  if (!ok || !studioReady()) return;
   // one face with every kind of paint on it (blush, stubble, glass, a glow behind), and Bit for the lights
   shoot(() => personShot({ ...ceoLook(''), stubble: true, glasses: true, glow: true, stars: true }, 'happy'));
   shoot(() => bitShot(bitModel(4), 'happy'));
+  if (waiting.size) {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    develop();
+  }
 }
 
 /** Forget every rendered portrait (a dev tool: the contact sheet re-renders after a hot reload). */
 export function clearPortraits() {
   cache.clear();
   waiting.clear();
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
 }

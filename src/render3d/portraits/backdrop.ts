@@ -4,36 +4,45 @@
  * the lunar horizon with the Earth over it, the inside of a habitat cylinder, a doubling curve on graph paper, the
  * swarm's first arc, a sparkle of good health. All of it sits unturned behind the figure.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { Fn, length, max, mix, smoothstep, sub, uniform, uv, vec2, vec4 } from 'three/tsl';
 import { C } from '../../render/palette';
 import { additive, blend, colour, geo, halo, hexOf, inside, lit, put, rand, shared, stick, type V3 } from './parts';
 import type { Look } from './looks';
 
-const walls = new Map<string, THREE.ShaderMaterial>();
+const walls = new Map<string, THREE.NodeMaterial>();
 /** The wall: three colours bottom to top (two looks' colours give a middle of their own), with a light pool and soft corners. */
-function wallMat(bottom: string, middle: string, top: string, pool: number): THREE.ShaderMaterial {
+function wallMat(bottom: string, middle: string, top: string, pool: number): THREE.NodeMaterial {
   const key = `${bottom}:${middle}:${top}:${pool}`;
   let m = walls.get(key);
   if (!m) {
-    m = new THREE.ShaderMaterial({
-      uniforms: { uA: { value: colour(bottom) }, uB: { value: colour(middle) }, uC: { value: colour(top) }, uPool: { value: pool } },
-      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }',
-      fragmentShader: `uniform vec3 uA; uniform vec3 uB; uniform vec3 uC; uniform float uPool; varying vec2 vUv;
-        void main() {
-          float y = vUv.y;
-          vec3 c = mix( uA, uB, smoothstep( 0.18, 0.5, y ) );
-          c = mix( c, uC, smoothstep( 0.45, 0.86, y ) );
-          // the key's pool on the wall, up and to the left of the head
-          float d = length( ( vUv - vec2( 0.44, 0.6 ) ) * vec2( 1.0, 1.15 ) );
-          c += uC * uPool * pow( max( 1.0 - d * 2.1, 0.0 ), 2.0 );
-          // the corners fall away
-          float v = length( ( vUv - 0.5 ) * vec2( 1.0, 1.0 ) );
-          c *= 1.0 - 0.3 * smoothstep( 0.22, 0.56, v );
-          gl_FragColor = vec4( c, 1.0 );
-          #include <colorspace_fragment>
-        }`,
-      depthWrite: false,
+    const cA = colour(bottom);
+    const cB = colour(middle);
+    const cC = colour(top);
+    const uA = uniform(cA);
+    const uB = uniform(cB);
+    const uC = uniform(cC);
+    const uPool = uniform(pool);
+    const frag = Fn(() => {
+      const st = uv();
+      const y = st.y;
+      let c = mix(uA, uB, smoothstep(0.18, 0.5, y));
+      c = mix(c, uC, smoothstep(0.45, 0.86, y));
+      // the key's pool on the wall, up and to the left of the head
+      const d = length(st.sub(vec2(0.44, 0.6)).mul(vec2(1.0, 1.15)));
+      const fall = max(sub(1.0, d.mul(2.1)), 0.0);
+      c = c.add(uC.mul(uPool).mul(fall.mul(fall)));
+      // the corners fall away
+      const v = length(st.sub(0.5));
+      c = c.mul(sub(1.0, smoothstep(0.22, 0.56, v).mul(0.3)));
+      return vec4(c, 1.0);
     });
+    m = new THREE.NodeMaterial();
+    m.fragmentNode = frag();
+    m.depthWrite = false;
+    m.fog = false;
+    m.toneMapped = false;
+    m.userData.colors = [cA.getHexString(), cB.getHexString(), cC.getHexString()];
     walls.set(key, m);
   }
   return m;

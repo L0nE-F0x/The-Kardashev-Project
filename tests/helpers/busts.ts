@@ -42,7 +42,11 @@ export function survey(shot: Shot): Survey {
     const e = m.matrixWorld.elements;
     if (!finite(m.geometry) || e.some((v) => !Number.isFinite(v))) broken++;
     const mat = m.material as THREE.Material & { color?: THREE.Color; uniforms?: Record<string, { value: unknown }> };
-    const colour = mat.color ? mat.color.getHexString() : JSON.stringify(Object.values(mat.uniforms ?? {}).map((u) => (u.value as THREE.Color)?.isColor ? (u.value as THREE.Color).getHexString() : ''));
+    const colour = mat.color
+      ? mat.color.getHexString()
+      : Array.isArray(mat.userData?.colors)
+        ? JSON.stringify(mat.userData.colors)
+        : JSON.stringify(Object.values(mat.uniforms ?? {}).map((u) => ((u.value as THREE.Color)?.isColor ? (u.value as THREE.Color).getHexString() : '')));
     rows.push(`${m.geometry.attributes.position.count}|${colour}|${Array.from(e, (v) => v.toFixed(3)).join(',')}`);
   });
   return { meshes, broken, print: rows.sort().join('\n') };

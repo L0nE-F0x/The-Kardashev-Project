@@ -4,7 +4,8 @@
  *
  * Units: a head is about 1 unit in radius, centred on the origin, facing +Z; +Y is up.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { Fn, length, max, pow, select, sub, uniform, uv, vec4 } from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { KEYS, PALETTE } from '../../render/palette';
 
@@ -40,25 +41,25 @@ function mat<M extends THREE.Material>(key: string, make: () => M): M {
   return m;
 }
 /** The figures' paint: matte, no metal. */
-export function matte(c: number | string, rough = 0.84): THREE.MeshStandardMaterial {
+export function matte(c: number | string, rough = 0.84): THREE.MeshStandardNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`m:${hex}:${rough}`, () => new THREE.MeshStandardMaterial({ color: colour(hex), roughness: rough, metalness: 0 }));
+  return mat(`m:${hex}:${rough}`, () => new THREE.MeshStandardNodeMaterial({ color: colour(hex), roughness: rough, metalness: 0 }));
 }
 /** A glazed bead: eyes, lenses, polished trim. */
 export const gloss = (c: number | string, rough = 0.28) => matte(c, rough);
 /** Paint laid thinly over what's under it (blush, stubble, lens tint). */
-export function sheer(c: number | string, opacity: number): THREE.MeshStandardMaterial {
+export function sheer(c: number | string, opacity: number): THREE.MeshStandardNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`s:${hex}:${opacity}`, () => new THREE.MeshStandardMaterial({ color: colour(hex), roughness: 0.9, metalness: 0, transparent: true, opacity, depthWrite: false }));
+  return mat(`s:${hex}:${opacity}`, () => new THREE.MeshStandardNodeMaterial({ color: colour(hex), roughness: 0.9, metalness: 0, transparent: true, opacity, depthWrite: false }));
 }
 /** Paint that thins out where the geometry says so (a `veil`'s per-vertex alpha): stubble, a shaved head. */
-export function tint(c: number | string, opacity: number): THREE.MeshStandardMaterial {
+export function tint(c: number | string, opacity: number): THREE.MeshStandardNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`t:${hex}:${opacity}`, () => new THREE.MeshStandardMaterial({ color: colour(hex), roughness: 0.95, metalness: 0, transparent: true, opacity, vertexColors: true, depthWrite: false }));
+  return mat(`t:${hex}:${opacity}`, () => new THREE.MeshStandardNodeMaterial({ color: colour(hex), roughness: 0.95, metalness: 0, transparent: true, opacity, vertexColors: true, depthWrite: false }));
 }
 let fade: THREE.DataTexture | null = null;
 /** Paint airbrushed on (`geo.plate()`): full in the middle, fading out to the rim. Lit like the rest. */
-export function soft(c: number | string, opacity: number): THREE.MeshStandardMaterial {
+export function soft(c: number | string, opacity: number): THREE.MeshStandardNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
   return mat(`f:${hex}:${opacity}`, () => {
     if (!fade) {
@@ -74,39 +75,47 @@ export function soft(c: number | string, opacity: number): THREE.MeshStandardMat
       fade.magFilter = fade.minFilter = THREE.LinearFilter;
       fade.needsUpdate = true;
     }
-    return new THREE.MeshStandardMaterial({ color: colour(hex), roughness: 0.9, metalness: 0, transparent: true, opacity, alphaMap: fade, depthWrite: false });
+    return new THREE.MeshStandardNodeMaterial({ color: colour(hex), roughness: 0.9, metalness: 0, transparent: true, opacity, alphaMap: fade, depthWrite: false });
   });
 }
 /** Something that is a light: unlit, at full strength. */
-export function lit(c: number | string, opacity = 1): THREE.MeshBasicMaterial {
+export function lit(c: number | string, opacity = 1): THREE.MeshBasicNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`l:${hex}:${opacity}`, () => new THREE.MeshBasicMaterial({ color: colour(hex), transparent: opacity < 1, opacity, depthWrite: opacity >= 1, toneMapped: false }));
+  return mat(`l:${hex}:${opacity}`, () => new THREE.MeshBasicNodeMaterial({ color: colour(hex), transparent: opacity < 1, opacity, depthWrite: opacity >= 1, toneMapped: false }));
 }
 /** An unlit colour seen from inside (the far wall of a tube you look along). */
-export function inside(c: number | string): THREE.MeshBasicMaterial {
+export function inside(c: number | string): THREE.MeshBasicNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`i:${hex}`, () => new THREE.MeshBasicMaterial({ color: colour(hex), side: THREE.BackSide, toneMapped: false }));
+  return mat(`i:${hex}`, () => new THREE.MeshBasicNodeMaterial({ color: colour(hex), side: THREE.BackSide, toneMapped: false }));
 }
 /** Light added on top of what's behind it (auras, beams, the soft part of a glow). */
-export function additive(c: number | string, opacity = 1): THREE.MeshBasicMaterial {
+export function additive(c: number | string, opacity = 1): THREE.MeshBasicNodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`a:${hex}:${opacity}`, () => new THREE.MeshBasicMaterial({ color: colour(hex), transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
+  return mat(`a:${hex}:${opacity}`, () => new THREE.MeshBasicNodeMaterial({ color: colour(hex), transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
 }
 /** A soft round glow on a flat disc (`geo.disc()`): bright in the middle, gone at the rim. Additive. */
-export function haloMat(c: number | string, strength = 1): THREE.ShaderMaterial {
+export function haloMat(c: number | string, strength = 1): THREE.NodeMaterial {
   const hex = typeof c === 'number' ? hexOf(c) : c;
-  return mat(`h:${hex}:${strength}`, () => new THREE.ShaderMaterial({
-    uniforms: { uCol: { value: colour(hex) }, uK: { value: strength } },
-    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }',
-    fragmentShader: `uniform vec3 uCol; uniform float uK; varying vec2 vUv;
-      void main() {
-        float d = length( vUv - 0.5 ) * 2.0;
-        float a = pow( max( 1.0 - d, 0.0 ), 2.2 ) * uK;
-        gl_FragColor = vec4( uCol * a, 1.0 );
-        #include <colorspace_fragment>
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  }));
+  return mat(`h:${hex}:${strength}`, () => {
+    const col = colour(hex);
+    const uCol = uniform(col);
+    const uK = uniform(strength);
+    const frag = Fn(() => {
+      const d = length(uv().sub(0.5)).mul(2.0);
+      const t = max(sub(1.0, d), 0.0);
+      const a = select(t.greaterThan(0.0), pow(max(t, 1e-6), 2.2), 0.0).mul(uK);
+      return vec4(uCol.mul(a), 1.0);
+    });
+    const m = new THREE.NodeMaterial();
+    m.fragmentNode = frag();
+    m.transparent = true;
+    m.depthWrite = false;
+    m.blending = THREE.AdditiveBlending;
+    m.fog = false;
+    m.toneMapped = false;
+    m.userData.colors = [col.getHexString()];
+    return m;
+  });
 }
 
 // ── geometries ──
@@ -167,7 +176,9 @@ export function put(parent: THREE.Object3D, g: THREE.BufferGeometry, m: THREE.Ma
   }
   if (o.r) mesh.rotation.set(o.r[0], o.r[1], o.r[2]);
   if (o.order) mesh.renderOrder = o.order;
-  const painted = (m as THREE.MeshStandardMaterial).isMeshStandardMaterial === true;
+  const painted =
+    (m as THREE.MeshStandardMaterial).isMeshStandardMaterial === true ||
+    (m as THREE.MeshStandardNodeMaterial).isMeshStandardNodeMaterial === true;
   mesh.castShadow = painted && !o.ghost && !m.transparent;
   mesh.receiveShadow = painted;
   parent.add(mesh);
