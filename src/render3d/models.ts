@@ -4,10 +4,42 @@
  * with the code-built pieces. People are rigged: copies share a skeleton layout and their figure's clips (the walk
  * from rigging, and Meshy library actions merged in with tools/glb-anim.mjs: idle, chat, phone, drink…).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, NodeBuilder, UniformNode } from 'three/webgpu';
+import {
+  attribute,
+  clamp,
+  cos,
+  cross,
+  diffuseColor,
+  dot,
+  float,
+  Fn,
+  If,
+  length,
+  Loop,
+  materialRoughness,
+  max,
+  mix,
+  normalLocal,
+  normalWorld,
+  positionGeometry,
+  property,
+  sin,
+  smoothstep,
+  specularColor,
+  specularColorBlended,
+  sqrt,
+  transformNormalToView,
+  uniform,
+  uniformArray,
+  vec2,
+  vec3,
+} from 'three/tsl';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { PALETTE } from '../render/palette';
+import { CampusStandardNodeMaterial } from './atmosphere';
 import { withClouds } from './kit';
 
 export type ModelName =
@@ -38,34 +70,44 @@ const clips = new Map<string, Map<string, THREE.AnimationClip>>();
 const loader = new GLTFLoader();
 
 /** Shared uniform: how hard textures are pulled to the palette. */
-export const paletteUniforms = { uPalPull: { value: 0.22 } };
+export const paletteUniforms = { uPalPull: uniform(0.22) };
 
 const PAL_KEYS = ['ink3', 'ink5', 'ink7', 'ink8', 'ink9', 'white', 'sky3', 'sky4', 'grn2', 'grn3', 'grn4', 'grn5', 'grn6', 'grn7',
   'snd2', 'snd3', 'snd4', 'snd5', 'snd6', 'snd7', 'snd8', 'rck2', 'rck3', 'rck4', 'rck5', 'rck6', 'red2', 'red3', 'org0', 'org1',
   'org2', 'yel0', 'yel1', 'cyn2', 'cyn3', 'cyn4', 'blu1', 'blu2', 'blu3', 'blu4', 'blu5', 'skn3', 'skn5'] as const;
 const palLinear = PAL_KEYS.map((k) => new THREE.Color(PALETTE[k]));
+const palSqrt = palLinear.map((c) => new THREE.Vector3(Math.sqrt(Math.max(0, c.r)), Math.sqrt(Math.max(0, c.g)), Math.sqrt(Math.max(0, c.b))));
+const uPal = uniformArray(palLinear, 'color');
+const uPalSqrt = uniformArray(palSqrt, 'vec3');
 
-function paletteMaterial(src: THREE.MeshStandardMaterial, skinned = false) {
-  const m = new THREE.MeshStandardMaterial({ map: src.map, color: 0xffffff, roughness: 0.9, metalness: 0 });
+/** Pull a linear RGB colour toward the nearest entry of `palLinear` in sqrt perceptual space. */
+function pullToPalette(cIn: Node<'vec3'>, strength: Node<'float'>): Node<'vec3'> {
+  return Fn(() => {
+    const c = max(cIn, 0.0).toVar();
+    const sc = sqrt(c);
+    const best = c.toVar();
+    const bd = float(1e9).toVar();
+    Loop(palLinear.length, ({ i }) => {
+      const ps = vec3(uPalSqrt.element(i) as unknown as Node<'vec3'>);
+      const d = ps.sub(sc).mul(vec3(0.9, 1.2, 0.8));
+      const dd = dot(d, d);
+      If(dd.lessThan(bd), () => {
+        bd.assign(dd);
+        best.assign(vec3(uPal.element(i) as unknown as Node<'vec3'>));
+      });
+    });
+    return mix(c, best, strength);
+  })() as unknown as Node<'vec3'>;
+}
+
+function paletteMaterial(src: THREE.MeshStandardMaterial, _skinned = false) {
+  void _skinned;
+  const m = withClouds(new CampusStandardNodeMaterial({ map: src.map, color: 0xffffff, roughness: 0.9, metalness: 0 }));
   if (m.map) m.map.anisotropy = 4;
-  m.onBeforeCompile = (sh) => {
-    sh.uniforms.uPalPull = paletteUniforms.uPalPull;
-    sh.uniforms.uPal = { value: palLinear };
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>\nuniform float uPalPull;\nuniform vec3 uPal[${palLinear.length}];`)
-      .replace('#include <map_fragment>', `#include <map_fragment>
-        {
-          vec3 c = diffuseColor.rgb; vec3 best = c; float bd = 1e9;
-          for (int i = 0; i < ${palLinear.length}; i++) {
-            vec3 d = (sqrt(uPal[i]) - sqrt(c)) * vec3(0.9, 1.2, 0.8);
-            float dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = uPal[i]; }
-          }
-          diffuseColor.rgb = mix(c, best, uPalPull);
-        }`);
+  m.diffuseColorHook = () => {
+    diffuseColor.rgb.assign(pullToPalette(diffuseColor.rgb, paletteUniforms.uPalPull));
   };
-  m.customProgramCacheKey = () => 'kp-palette' + (skinned ? '-skin' : '');
-  return withClouds(m);
+  return m;
 }
 
 // ── vehicles: glass and paint ─────────────────────────────────────────────────────────────────
@@ -161,97 +203,151 @@ function paintUniforms(look: CarLook, mode: 0 | 1 | 2, paint: string | null) {
 }
 
 /** A vehicle's wheels: how far they have turned (x, radians) and how far the front ones are steered (y). */
-export type WheelState = { value: THREE.Vector2 };
+export type WheelState = UniformNode<'vec2'>;
 /** Parked: every shared vehicle material's wheels stand still, pointing ahead. */
-const PARKED: WheelState = { value: new THREE.Vector2(0, 0) };
+const PARKED: WheelState = uniform(new THREE.Vector2(0, 0));
 
-/** The wheels' part of a vehicle's vertex shader (the lit pass and the shadow pass share it). */
-const WHEEL_VS = `
-  attribute vec4 aAxle; uniform vec3 uCarAxis; uniform vec3 uCarUpDir; uniform vec2 uCarSpin;
-  vec3 kpRot(vec3 v, vec3 k, float a) { float c = cos(a), s = sin(a); return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0 - c)); }
-  // round the axle, then (the front wheels, w = 2) round the upright through the wheel's middle
-  vec3 kpWheel(vec3 v) { v = kpRot(v, uCarAxis, uCarSpin.x); return aAxle.w > 1.5 ? kpRot(v, uCarUpDir, uCarSpin.y) : v; }`;
+/** Rodrigues rotation of `v` around unit axis `k` by angle `a` (radians). */
+function kpRot(v: Node<'vec3'>, k: Node<'vec3'>, a: Node<'float'>): Node<'vec3'> {
+  const c = cos(a);
+  const s = sin(a);
+  return v.mul(c).add(cross(k, v).mul(s)).add(k.mul(dot(k, v).mul(float(1.0).sub(c))));
+}
+
+/** Vehicle material with TSL glass Fresnel F0 = 0.07 override in `setupSpecular`. */
+class CampusCarNodeMaterial extends CampusStandardNodeMaterial {
+  glassProp: Node<'float'> | null = null;
+
+  static override get type(): string {
+    return 'CampusCarNodeMaterial';
+  }
+
+  override setupSpecular(): void {
+    super.setupSpecular();
+    if (this.glassProp !== null) {
+      specularColor.assign(mix(specularColor, vec3(0.07), this.glassProp));
+      specularColorBlended.assign(mix(specularColorBlended, vec3(0.07), this.glassProp));
+    }
+  }
+
+  override customProgramCacheKey(): string {
+    return super.customProgramCacheKey() + '|kp-car';
+  }
+
+  override copy(source: THREE.Material): this {
+    super.copy(source);
+    if ('glassProp' in source) {
+      this.glassProp = (source as CampusCarNodeMaterial).glassProp ?? null;
+    }
+    return this;
+  }
+}
 
 function carMaterial(map: THREE.Texture | null, name: string, part: CarPart, look: CarLook, paint: string | null, spin: WheelState = PARKED) {
   const { up, axis, fwd } = part;
   const cfg = CAR_GLASS[name] ?? { lum: [0.09, 0.15] as [number, number], from: 0.45 };
-  const m = new THREE.MeshStandardMaterial({ map, color: 0xffffff, roughness: 0.55, metalness: 0 });
+  const m = new CampusCarNodeMaterial({ map, color: 0xffffff, roughness: 0.55, metalness: 0 });
+  withClouds(m);
   const { body, to } = paintUniforms(look, cfg.mode ?? look.mode, paint);
   if (cfg.tol) body.z = cfg.tol;
   const glass = new THREE.Vector4(cfg.lum[0], cfg.lum[1], cfg.from, cfg.hubs ? 1 : 0);
-  m.onBeforeCompile = (sh) => {
-    sh.uniforms.uPalPull = paletteUniforms.uPalPull;
-    sh.uniforms.uPal = { value: palLinear };
-    sh.uniforms.uCarBody = { value: body };
-    sh.uniforms.uCarPaint = { value: to };
-    sh.uniforms.uCarGlass = { value: glass };
-    sh.uniforms.uCarUp = { value: up };
-    sh.uniforms.uCarAxis = { value: axis };
-    sh.uniforms.uCarFwd = { value: fwd };
-    sh.uniforms.uCarCab = { value: cfg.cab ?? 2 };
-    sh.uniforms.uCarSpin = spin;
-    sh.uniforms.uCarUpDir = { value: part.upDir };
-    // the wheels turn: their vertices (aAxle: the wheel's middle, w = 1, or 2 on the steered axle) go round
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', `#include <common>
-        uniform vec4 uCarUp; varying float vCarY; uniform vec4 uCarFwd; varying float vCarX;${WHEEL_VS}`)
-      .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\nif (aAxle.w > 0.5) objectNormal = kpWheel(objectNormal);')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCarY = dot(uCarUp.xyz, position) + uCarUp.w;\nvCarX = dot(uCarFwd.xyz, position) + uCarFwd.w;\nif (aAxle.w > 0.5) transformed = aAxle.xyz + kpWheel(transformed - aAxle.xyz);');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        uniform float uPalPull; uniform vec3 uPal[${palLinear.length}];
-        uniform vec4 uCarBody; uniform vec4 uCarPaint; uniform vec4 uCarGlass; varying float vCarY;
-        uniform float uCarCab; varying float vCarX;
-        float kpGlass = 0.0;`)
-      .replace('#include <map_fragment>', `#include <map_fragment>
-        {
-          vec3 c = max(diffuseColor.rgb, 0.0);
-          float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-          // glass: dark and cool, above the wheels
-          kpGlass = (1.0 - smoothstep(uCarGlass.x, uCarGlass.y, lum)) * smoothstep(-0.012, 0.012, c.b - c.r) * smoothstep(uCarGlass.z, uCarGlass.z + 0.07, vCarY);
-          vec3 g = sqrt(c);
-          float Y = dot(g, vec3(0.299, 0.587, 0.114));
-          vec2 iq = vec2(dot(g, vec3(0.596, -0.274, -0.322)), dot(g, vec3(0.211, -0.523, 0.312)));
-          float ch = length(iq);
-          float own = smoothstep(uCarBody.z, uCarBody.z + (1.0 - uCarBody.z) * 0.6, dot(iq / max(ch, 1e-4), uCarBody.xy));
-          if (uCarGlass.w > 0.5) {
-            float hub = (1.0 - smoothstep(0.28, 0.34, vCarY)) * (1.0 - own) * smoothstep(0.08, 0.14, ch) * smoothstep(0.3, 0.42, Y);
-            c = mix(c, vec3(Y * Y * 0.9) * vec3(0.97, 1.0, 1.04), hub);
-          }
-          if (uCarBody.w > 1.5) {
-            // a white body takes the paint; lights and chrome keep a little of their own
-            float m = smoothstep(0.5, 0.66, Y) * (1.0 - smoothstep(0.05, 0.11, ch));
-            c = mix(c, c * uCarPaint.rgb, m);
-          } else if (uCarBody.w > 0.5) {
-            float m = own * smoothstep(0.03, 0.09, ch) * (1.0 - kpGlass) * (1.0 - smoothstep(uCarCab, uCarCab + 0.012, vCarX));
-            vec2 q2 = vec2(iq.x * uCarPaint.x - iq.y * uCarPaint.y, iq.x * uCarPaint.y + iq.y * uCarPaint.x) * uCarPaint.z;
-            float y2 = Y * uCarPaint.w;
-            vec3 g2 = clamp(vec3(y2 + 0.956 * q2.x + 0.621 * q2.y, y2 - 0.272 * q2.x - 0.647 * q2.y, y2 - 1.106 * q2.x + 1.703 * q2.y), 0.0, 1.0);
-            c = mix(c, g2 * g2, m);
-          }
-          vec3 best = c; float bd = 1e9;
-          for (int i = 0; i < ${palLinear.length}; i++) {
-            vec3 d = (sqrt(uPal[i]) - sqrt(c)) * vec3(0.9, 1.2, 0.8);
-            float dd = dot(d, d);
-            if (dd < bd) { bd = dd; best = uPal[i]; }
-          }
-          diffuseColor.rgb = mix(c, best, uPalPull * 0.6);
-        }`)
-      .replace('#include <lights_physical_fragment>', `
-        {
-          // (a level roof is never a window)
-          kpGlass *= 1.0 - smoothstep(0.9, 0.98, inverseTransformDirection(normal, viewMatrix).y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.012, 0.02, 0.03), kpGlass * 0.8);
-          roughnessFactor = mix(roughnessFactor, 0.07, kpGlass);
-        }
-        #include <lights_physical_fragment>
-        material.specularColor = mix(material.specularColor, vec3(0.07), kpGlass);`);
+
+  const uCarBody = uniform(body);
+  const uCarPaint = uniform(to);
+  const uCarGlass = uniform(glass);
+  const uCarUp = uniform(up);
+  const uCarAxis = uniform(axis);
+  const uCarFwd = uniform(fwd);
+  const uCarCab = uniform(cfg.cab ?? 2);
+  const uCarUpDir = uniform(part.upDir);
+  const aAxle = attribute('aAxle', 'vec4');
+
+  const kpWheel = (v: Node<'vec3'>): Node<'vec3'> => {
+    const spun = kpRot(v, uCarAxis, spin.x);
+    return aAxle.w.greaterThan(1.5).select(kpRot(spun, uCarUpDir, spin.y), spun);
   };
-  m.customProgramCacheKey = () => 'kp-car';
+
+  // Vertex displacement: wheels spin around their axle and front wheels steer; automatically runs in shadow pass too.
+  m.positionNode = Fn(() => {
+    const p = positionGeometry;
+    const rotated = aAxle.xyz.add(kpWheel(p.sub(aAxle.xyz)));
+    return aAxle.w.greaterThan(0.5).select(rotated, p);
+  })() as unknown as Node<'vec3'>;
+
+  // Vertex normal rotation: wheel normals spin and steer with their geometry.
+  const rotNormalView = transformNormalToView(
+    aAxle.w.greaterThan(0.5).select(kpWheel(normalLocal), normalLocal),
+  ).toVarying('vCarNormalView').normalize();
+  m.normalNode = rotNormalView;
+
+  const vCarY = dot(uCarUp.xyz, positionGeometry).add(uCarUp.w).toVarying('vCarY');
+  const vCarX = dot(uCarFwd.xyz, positionGeometry).add(uCarFwd.w).toVarying('vCarX');
+  const kpGlassProp = property('float', 'kpCarGlass') as unknown as Node<'float'>;
+  m.glassProp = kpGlassProp;
+
+  m.diffuseColorHook = (_builder: NodeBuilder) => {
+    void _builder;
+    const c = max(diffuseColor.rgb, 0.0).toVar();
+    const lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    // glass: dark and cool, above the wheels
+    const kpGlass0 = float(1.0)
+      .sub(smoothstep(uCarGlass.x, uCarGlass.y, lum))
+      .mul(smoothstep(-0.012, 0.012, c.b.sub(c.r)))
+      .mul(smoothstep(uCarGlass.z, uCarGlass.z.add(0.07), vCarY));
+    const g = sqrt(c);
+    const Y = dot(g, vec3(0.299, 0.587, 0.114));
+    const iq = vec2(dot(g, vec3(0.596, -0.274, -0.322)), dot(g, vec3(0.211, -0.523, 0.312)));
+    const ch = length(iq);
+    const own = smoothstep(
+      uCarBody.z,
+      uCarBody.z.add(float(1.0).sub(uCarBody.z).mul(0.6)),
+      dot(iq.div(max(ch, 1e-4)), uCarBody.xy),
+    );
+    if (cfg.hubs) {
+      const hub = float(1.0)
+        .sub(smoothstep(0.28, 0.34, vCarY))
+        .mul(float(1.0).sub(own))
+        .mul(smoothstep(0.08, 0.14, ch))
+        .mul(smoothstep(0.3, 0.42, Y));
+      c.assign(mix(c, vec3(Y.mul(Y).mul(0.9)).mul(vec3(0.97, 1.0, 1.04)), hub));
+    }
+    if (body.w > 1.5) {
+      // a white body takes the paint; lights and chrome keep a little of their own
+      const mask = smoothstep(0.5, 0.66, Y).mul(float(1.0).sub(smoothstep(0.05, 0.11, ch)));
+      c.assign(mix(c, c.mul(uCarPaint.rgb), mask));
+    } else if (body.w > 0.5) {
+      const mask = own
+        .mul(smoothstep(0.03, 0.09, ch))
+        .mul(float(1.0).sub(kpGlass0))
+        .mul(float(1.0).sub(smoothstep(uCarCab, uCarCab.add(0.012), vCarX)));
+      const q2 = vec2(
+        iq.x.mul(uCarPaint.x).sub(iq.y.mul(uCarPaint.y)),
+        iq.x.mul(uCarPaint.y).add(iq.y.mul(uCarPaint.x)),
+      ).mul(uCarPaint.z);
+      const y2 = Y.mul(uCarPaint.w);
+      const g2 = clamp(
+        vec3(
+          y2.add(q2.x.mul(0.956)).add(q2.y.mul(0.621)),
+          y2.sub(q2.x.mul(0.272)).sub(q2.y.mul(0.647)),
+          y2.sub(q2.x.mul(1.106)).add(q2.y.mul(1.703)),
+        ),
+        0.0,
+        1.0,
+      );
+      c.assign(mix(c, g2.mul(g2), mask));
+    }
+    const pulled = pullToPalette(c, paletteUniforms.uPalPull.mul(0.6));
+    // (a level roof is never a window)
+    const kpGlass = kpGlass0.mul(float(1.0).sub(smoothstep(0.9, 0.98, normalWorld.y)));
+    kpGlassProp.assign(kpGlass);
+    diffuseColor.rgb.assign(mix(pulled, vec3(0.012, 0.02, 0.03), kpGlass.mul(0.8)));
+  };
+  m.roughnessNode = mix(materialRoughness, float(0.07), kpGlassProp);
+
   // (a moving vehicle's own material is freed with it; its texture is the model's, kept)
   if (spin === PARKED) m.userData.shared = true;
   if (map) map.userData.shared = true;
-  return withClouds(m);
+  return m;
 }
 
 /** Per vehicle model: each mesh's texture, its "up" in the mesh's own space, its look, and the paints made so far. */
@@ -406,7 +502,7 @@ export function drivenCar(o: THREE.Object3D): { spin: WheelState; r: number; bas
   const n = o.userData.model as string;
   const info = carParts.get(n);
   if (!info || !info.wheels.length) return null;
-  const spin: WheelState = { value: new THREE.Vector2(0, 0) };
+  const spin: WheelState = uniform(new THREE.Vector2(0, 0));
   const paint = CAR_PAINTS[(o.userData.paint as number) ?? 0];
   let i = 0;
   o.traverse((c) => {
@@ -414,19 +510,8 @@ export function drivenCar(o: THREE.Object3D): { spin: WheelState; r: number; bas
     if (!mesh.isMesh) return;
     const p = info.meshes[i++];
     if (!p) return;
+    // WebGPURenderer automatically uses `material.positionNode` in shadow passes, so wheels turn in shadows too.
     mesh.material = carMaterial(p.map, n, p, info.look, paint, spin);
-    // its shadow's wheels turn with it
-    const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-    depth.onBeforeCompile = (sh) => {
-      sh.uniforms.uCarAxis = { value: p.axis };
-      sh.uniforms.uCarUpDir = { value: p.upDir };
-      sh.uniforms.uCarSpin = spin;
-      sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', `#include <common>${WHEEL_VS}`)
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nif (aAxle.w > 0.5) transformed = aAxle.xyz + kpWheel(transformed - aAxle.xyz);');
-    };
-    depth.customProgramCacheKey = () => 'kp-car-depth';
-    mesh.customDepthMaterial = depth;
   });
   // (the distance between the first and the last axle: what the steering angle is worked out from)
   const xs = info.wheels.map((w) => w.x);

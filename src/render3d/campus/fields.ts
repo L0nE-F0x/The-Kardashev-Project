@@ -5,7 +5,30 @@
  * tree lines and hedgerows along some of their edges. Pure planning here; ground.ts keeps plants off the fields and
  * campusScene.ts draws them.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  abs,
+  atan,
+  attribute,
+  clamp,
+  diffuseColor,
+  dot,
+  float,
+  floor,
+  fract,
+  fwidth,
+  length,
+  max,
+  mix,
+  positionWorld,
+  sin,
+  smoothstep,
+  step,
+  vec2,
+  vec3,
+} from 'three/tsl';
+import { CampusStandardNodeMaterial } from '../atmosphere';
 import { rng, withClouds } from '../kit';
 import type { Backdrop } from './ground';
 import type { Rect } from './layout';
@@ -121,53 +144,79 @@ const CROP_PAINT: Record<Crop, { a: string; b: string; rows: number; furrow: num
   orchard: { a: '#4f8034', b: '#8a8a52', rows: 5.0, furrow: 0.7 },
 };
 
-const fieldMats = new Map<Crop, THREE.MeshStandardMaterial>();
-function fieldMaterial(crop: Crop) {
+function fieldHash(p: Node<'vec2'>): Node<'float'> {
+  return fract(sin(dot(p, vec2(127.1, 311.7))).mul(43758.5453));
+}
+
+function fieldNoise(p: Node<'vec2'>): Node<'float'> {
+  const i = floor(p);
+  const f0 = fract(p);
+  const f = f0.mul(f0).mul(vec2(3.0).sub(f0.mul(2.0)));
+  return mix(
+    mix(fieldHash(i), fieldHash(i.add(vec2(1.0, 0.0))), f.x),
+    mix(fieldHash(i.add(vec2(0.0, 1.0))), fieldHash(i.add(vec2(1.0, 1.0))), f.x),
+    f.y,
+  );
+}
+
+const fieldMats = new Map<Crop, CampusStandardNodeMaterial>();
+function fieldMaterial(crop: Crop): CampusStandardNodeMaterial {
   const m0 = fieldMats.get(crop);
   if (m0) return m0;
   const p = CROP_PAINT[crop];
   const ca = new THREE.Color(p.a), cb = new THREE.Color(p.b);
-  const v3 = (c: THREE.Color) => `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`;
-  const m = withClouds(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 }));
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, rr) => {
-    prev?.call(m, sh, rr);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 fieldUV; varying vec2 vField; varying vec3 vFieldW;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvField = fieldUV; vFieldW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying vec2 vField; varying vec3 vFieldW;
-        float fh(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-        float fn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-          return mix(mix(fh(i), fh(i + vec2(1, 0)), f.x), mix(fh(i + vec2(0, 1)), fh(i + vec2(1, 1)), f.x), f.y); }`)
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          ${crop === 'pivot' ? 'float coord = length(vField);' : 'float coord = vField.y;'}
-          float ph = coord / ${p.rows.toFixed(2)};
-          float fw = max(fwidth(ph), 1e-4);
-          // rows: a soft triangle wave, faded to its average once a row is under a pixel or two
-          float tri = abs(fract(ph) - 0.5) * 2.0;
-          float rowsK = clamp(1.0 - (fw - 0.25) * 2.0, 0.0, 1.0);
-          float row = mix(0.5, smoothstep(0.25, 0.75, tri), rowsK);
-          vec3 a = ${v3(ca)}, b = ${v3(cb)};
-          float n = fn(vFieldW.xz * 0.06) * 0.6 + fn(vFieldW.xz * 0.35) * 0.4;
-          vec3 col = mix(b, a, mix(1.0, row, ${p.furrow.toFixed(2)}));
-          col *= 0.9 + n * 0.2;
-          ${crop === 'wheat' || crop === 'stubble' ? 'col = mix(col, col * vec3(1.08, 1.02, 0.85), smoothstep(0.55, 0.8, fn(vFieldW.xz * 0.02 + 3.0)));' : ''}
-          ${crop === 'pivot' ? '// the pivot arm\n          float ang = atan(vField.y, length(vField) > 1e-6 ? vField.x : 1.0); col *= 1.0 - 0.5 * (1.0 - smoothstep(0.0, 0.02 + fwidth(ang), abs(ang - 0.7))) * step(length(vField), 1e9);' : ''}
-          ${crop === 'pivot' ? `// worked in quarters: one cut to stubble, one a darker crop, the wheel tracks as rings (from afar a
-          // circle of one flat green read as a mistake in the desert)
-          float quarter = floor((ang + 3.14159265) / 1.5707963);
-          vec3 cut = vec3(0.78, 0.67, 0.44) * (0.9 + n * 0.2);
-          col = mix(col, cut, step(0.5, quarter) * step(quarter, 1.5));
-          col *= mix(1.0, 0.8, step(2.5, quarter));
-          float ring = abs(fract(length(vField) / 14.0) - 0.5) * 2.0;
-          col *= 1.0 - 0.22 * (1.0 - smoothstep(0.0, 0.08 + fwidth(length(vField) / 14.0) * 2.0, ring));` : ''}
-          diffuseColor.rgb = col;
-        }`);
+  const m = withClouds(
+    new CampusStandardNodeMaterial({
+      color: 0xffffff,
+      roughness: 0.95,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    }),
+  );
+  const vField = attribute('fieldUV', 'vec2').toVarying('vField');
+
+  const prevDiffuseHook = m.diffuseColorHook;
+  m.diffuseColorHook = (builder) => {
+    prevDiffuseHook?.(builder);
+    const vFieldW = positionWorld.xz;
+    const fieldLen = length(vField);
+    const coord = crop === 'pivot' ? fieldLen : vField.y;
+    const ph = coord.div(p.rows);
+    const fw = max(fwidth(ph), 1e-4);
+    // rows: a soft triangle wave, faded to its average once a row is under a pixel or two
+    const tri = abs(fract(ph).sub(0.5)).mul(2.0);
+    const rowsK = clamp(float(1.0).sub(fw.sub(0.25).mul(2.0)), 0.0, 1.0);
+    const row = mix(0.5, smoothstep(0.25, 0.75, tri), rowsK);
+    const a = vec3(ca.r, ca.g, ca.b);
+    const b = vec3(cb.r, cb.g, cb.b);
+    const n = fieldNoise(vFieldW.mul(0.06)).mul(0.6).add(fieldNoise(vFieldW.mul(0.35)).mul(0.4));
+    let col: Node<'vec3'> = mix(b, a, mix(1.0, row, p.furrow)).mul(float(0.9).add(n.mul(0.2)));
+    if (crop === 'wheat' || crop === 'stubble') {
+      col = mix(col, col.mul(vec3(1.08, 1.02, 0.85)), smoothstep(0.55, 0.8, fieldNoise(vFieldW.mul(0.02).add(3.0))));
+    }
+    if (crop === 'pivot') {
+      // the pivot arm (all derivatives strictly in uniform control flow)
+      const safeX = fieldLen.greaterThan(1e-6).select(vField.x, float(1.0));
+      const ang = atan(vField.y, safeX);
+      const angFw = fwidth(ang);
+      const armMask = float(1.0).sub(smoothstep(0.0, float(0.02).add(angFw), abs(ang.sub(0.7))));
+      col = col.mul(float(1.0).sub(armMask.mul(0.5)));
+      // worked in quarters: one cut to stubble, one a darker crop, the wheel tracks as rings (from afar a
+      // circle of one flat green read as a mistake in the desert)
+      const quarter = floor(ang.add(Math.PI).div(Math.PI / 2));
+      const cut = vec3(0.78, 0.67, 0.44).mul(float(0.9).add(n.mul(0.2)));
+      col = mix(col, cut, step(0.5, quarter).mul(step(quarter, 1.5)));
+      col = col.mul(mix(1.0, 0.8, step(2.5, quarter)));
+      const ringCoord = fieldLen.div(14.0);
+      const ringFw = fwidth(ringCoord);
+      const ring = abs(fract(ringCoord).sub(0.5)).mul(2.0);
+      const ringMask = float(1.0).sub(smoothstep(0.0, float(0.08).add(ringFw.mul(2.0)), ring));
+      col = col.mul(float(1.0).sub(ringMask.mul(0.22)));
+    }
+    diffuseColor.rgb.assign(col);
   };
-  m.customProgramCacheKey = () => 'field-' + crop;
+
   m.userData.shared = true;
   fieldMats.set(crop, m);
   return m;

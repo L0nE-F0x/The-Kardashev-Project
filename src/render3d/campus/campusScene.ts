@@ -4,7 +4,7 @@
  * DioramaScene: hover a facility or an empty plot, click to select the site, greet the advisors,
  * the menu tour's autoPan.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { Game } from '../../game/game';
 import type { PixelPointer } from '../../render/stage';
 import type { Scene3D } from '../stage3d';
@@ -1472,7 +1472,7 @@ export class CampusScene implements Scene3D {
     // sweep along the road smoothly
     if (atmo.uLampK.value.x > 0 && (this.lampAge -= 1) <= 0) {
       this.lampAge = quality.level === 'high' ? 2 : 4;
-      this.lamps.render((this.game.stage as unknown as { renderer: THREE.WebGLRenderer }).renderer, this.scene);
+      this.lamps.render((this.game.stage as unknown as { renderer: THREE.WebGPURenderer }).renderer, this.scene);
     }
     // the picture is developed for the hour; at night the lamps and windows bloom
     this.look.exposure = this.sky.exposure;
@@ -1907,8 +1907,6 @@ function sceneryMat(m: THREE.Material, light: number, tint?: [number, number, nu
     c = m.clone();
     (c as THREE.MeshStandardMaterial).color?.setScalar(light);
     if (tint) (c as THREE.MeshStandardMaterial).color?.multiply(new THREE.Color(tint[0], tint[1], tint[2]));
-    c.onBeforeCompile = m.onBeforeCompile;
-    c.customProgramCacheKey = m.customProgramCacheKey;
     c.userData.shared = true;
     sceneryMats.set(key, c);
   }

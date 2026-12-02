@@ -3,8 +3,37 @@
  * mountain, boreal, temperate, tropical, savanna, volcanic, lunar), flattened where the campus
  * stands, with far scenery (mesas, ranges, hills, sea, a volcano) and its plants.
  */
-import * as THREE from 'three';
-import { col, fbm, mix, noise, rng, smooth, withClouds, withGrain, type Paint } from '../kit';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  cameraPosition,
+  cameraViewMatrix,
+  clamp,
+  diffuseColor,
+  distance,
+  float,
+  floor,
+  Fn,
+  fract,
+  If,
+  int,
+  max,
+  mix as tslMix,
+  normalize,
+  normalView,
+  normalWorldGeometry,
+  positionWorld,
+  sin,
+  smoothstep,
+  texture,
+  uniform,
+  uniformArray,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import { CampusStandardNodeMaterial, toCampusMaterial } from '../atmosphere';
+import { col, fbm, grainTexture, mix, noise, rng, smooth, withClouds, withGrain, type Paint } from '../kit';
 import type { Rect } from './layout';
 import { plantField, type Placement, type TreeKind } from './trees';
 import { quality } from '../quality';
@@ -258,7 +287,7 @@ export function buildGround(o: GroundOpts, models: GroundModels = {}): Ground {
   const pos = new Float32Array(nx * nz * 3);
   const cols = new Float32Array(nx * nz * 3);
   const strata = def.strata?.map((p) => col(p));
-  rockUniforms.uStrata.value.forEach((c, i) => c.copy(strata ? strata[i % strata.length] : col(def.rock)).multiplyScalar(strata ? 1 : 0.86 + (i % 3) * 0.09));
+  rockStrata.forEach((c, i) => c.copy(strata ? strata[i % strata.length] : col(def.rock)).multiplyScalar(strata ? 1 : 0.86 + (i % 3) * 0.09));
   rockUniforms.uStrataStep.value = strata ? 7 : 4;
   // the bump costs six texture reads a pixel over most of the screen: the high preset only
   rockUniforms.uBump.value = quality.level === 'high' ? 1 : 0;
@@ -457,62 +486,76 @@ function meshHeight(xs: number[], zs: number[], hs: Float32Array, exact: (x: num
 }
 
 /** The cliffs' colours for the ground in view (one campus is drawn at a time): the backdrop's strata, or its rock. */
-const rockUniforms = { uStrata: { value: Array.from({ length: 6 }, () => new THREE.Color()) }, uStrataStep: { value: 7 }, uBump: { value: 1 } };
+const rockStrata = Array.from({ length: 6 }, () => new THREE.Color());
+const rockUniforms = {
+  uStrata: uniformArray(rockStrata, 'color'),
+  uStrataStep: uniform(7),
+  uBump: uniform(1),
+};
 
 /**
  * Steep ground shows its rock, drawn per pixel from the height: level strata with ledges and weathering streaks
  * (mesas and canyon walls), where the mesh's own corner colours would smear down a cliff. Also a fine bump from the
  * grain, so low sun rakes across the land instead of lying flat on it (the high preset).
  */
-function withRock<M extends THREE.MeshStandardMaterial>(m: M): M {
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev.call(m, sh, r);
-    Object.assign(sh.uniforms, rockUniforms);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform vec3 uStrata[6]; uniform float uStrataStep; uniform float uBump;')
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          vec3 wn = inverseTransformDirection(normalize(vNormal), viewMatrix);
-          float steep = smoothstep(0.86, 0.62, wn.y);
-          if (steep > 0.0) {
-            float warp = texture2D(uGrain, vGrainW.xz * 0.0031).g * 9.0 + texture2D(uGrain, vGrainW.xz * 0.021).r * 2.0;
-            // layers of uneven thickness (a slow wobble in the step), each a shade off the cliff's mean colour
-            float t = (vGrainW.y + warp) / uStrataStep;
-            t += sin(t * 1.7) * 0.6;
-            float f = fract(t);
-            int i = int(clamp(mod(floor(t), 6.0), 0.0, 5.0));
-            vec3 mean = (uStrata[0] + uStrata[1] + uStrata[2] + uStrata[3] + uStrata[4] + uStrata[5]) / 6.0;
-            vec3 band = mix(mean, mix(uStrata[i], uStrata[int(clamp(mod(float(i) + 1.0, 6.0), 0.0, 5.0))], smoothstep(0.82, 1.0, f)), 0.62);
-            // a shadowed ledge under each layer, streaks where water runs down the face
-            band *= 1.0 - 0.2 * smoothstep(0.8, 0.97, f) * (1.0 - smoothstep(0.97, 1.0, f));
-            float streak = texture2D(uGrain, vec2((vGrainW.x + vGrainW.z) * 0.035, vGrainW.y * 0.004)).r;
-            band *= 0.86 + 0.28 * streak;
-            diffuseColor.rgb = mix(diffuseColor.rgb, band, steep);
-          }
-        }`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          // a bump from the grain (finite differences), fading out with distance
-          float bk = (1.0 - smoothstep(60.0, 420.0, distance(vGrainW, cameraPosition))) * 0.55 * uBump;
-          if (bk > 0.01) {
-            vec2 buv = vGrainW.xz * 0.045; float e = 0.004;
-            float h0 = texture2D(uGrain, buv).r + texture2D(uGrain, buv * 4.3).b * 0.4;
-            float hx = texture2D(uGrain, buv + vec2(e, 0.0)).r + texture2D(uGrain, (buv + vec2(e, 0.0)) * 4.3).b * 0.4;
-            float hz = texture2D(uGrain, buv + vec2(0.0, e)).r + texture2D(uGrain, (buv + vec2(0.0, e)) * 4.3).b * 0.4;
-            vec3 bw = normalize(vec3((h0 - hx) * 2.6, 1.0, (h0 - hz) * 2.6));
-            // tilt the surface normal by the bump's lean (world x and z, taken to view space)
-            normal = normalize(normal + (viewMatrix * vec4(bw.x, 0.0, bw.z, 0.0)).xyz * bk);
-          }
-        }`);
+function withRock(m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial): CampusStandardNodeMaterial {
+  const cm = toCampusMaterial(m);
+  const grainNode = texture(grainTexture());
+
+  const prevDiffuseHook = cm.diffuseColorHook;
+  cm.diffuseColorHook = (builder) => {
+    prevDiffuseHook?.(builder);
+    const steep = float(1.0).sub(smoothstep(0.62, 0.86, normalWorldGeometry.y));
+    // Sample grain outside non-uniform branches so WGSL implicit-derivative uniformity is strictly preserved.
+    const warp = grainNode.sample(positionWorld.xz.mul(0.0031)).g.mul(9.0)
+      .add(grainNode.sample(positionWorld.xz.mul(0.021)).r.mul(2.0));
+    const streak = grainNode.sample(vec2(positionWorld.x.add(positionWorld.z).mul(0.035), positionWorld.y.mul(0.004))).r;
+
+    // layers of uneven thickness (a slow wobble in the step), each a shade off the cliff's mean colour
+    const t0 = positionWorld.y.add(warp).div(max(rockUniforms.uStrataStep, 1e-4));
+    const t = t0.add(sin(t0.mul(1.7)).mul(0.6));
+    const f = fract(t);
+    const fl = floor(t);
+    const iF = clamp(fl.sub(floor(fl.div(6.0)).mul(6.0)), 0.0, 5.0);
+    const iNextF = clamp(iF.add(1.0).sub(floor(iF.add(1.0).div(6.0)).mul(6.0)), 0.0, 5.0);
+    const i0 = int(iF);
+    const i1 = int(iNextF);
+    const s = rockUniforms.uStrata;
+    const strataAt = (idx: number | Node<'int'>) => vec3(s.element(idx) as unknown as Node<'vec3'>);
+    const mean = strataAt(0).add(strataAt(1)).add(strataAt(2)).add(strataAt(3)).add(strataAt(4)).add(strataAt(5)).div(6.0);
+    const bandPair = tslMix(strataAt(i0), strataAt(i1), smoothstep(0.82, 1.0, f));
+    const ledge = float(1.0).sub(smoothstep(0.8, 0.97, f).mul(float(1.0).sub(smoothstep(0.97, 1.0, f))).mul(0.2));
+    const band = tslMix(mean, bandPair, 0.62).mul(ledge).mul(float(0.86).add(streak.mul(0.28)));
+    diffuseColor.rgb.assign(tslMix(diffuseColor.rgb, band, steep));
   };
-  const key = m.customProgramCacheKey.bind(m);
-  m.customProgramCacheKey = () => key() + '-rock';
-  return m;
+
+  const baseNormal = cm.normalNode ? vec3(cm.normalNode as Node<'vec3'>) : normalView;
+  cm.normalNode = Fn(() => {
+    const nrm = baseNormal.toVar();
+    // uBump is a uniform (0 on low/medium, 1 on high), so gating on it stays in uniform control flow for WGSL.
+    If(rockUniforms.uBump.greaterThan(0.5), () => {
+      const bk = float(1.0)
+        .sub(smoothstep(60.0, 420.0, distance(positionWorld, cameraPosition)))
+        .mul(0.55)
+        .mul(rockUniforms.uBump);
+      const buv = positionWorld.xz.mul(0.045);
+      const e = 0.004;
+      const h0 = grainNode.sample(buv).r.add(grainNode.sample(buv.mul(4.3)).b.mul(0.4));
+      const hx = grainNode.sample(buv.add(vec2(e, 0.0))).r.add(grainNode.sample(buv.add(vec2(e, 0.0)).mul(4.3)).b.mul(0.4));
+      const hz = grainNode.sample(buv.add(vec2(0.0, e))).r.add(grainNode.sample(buv.add(vec2(0.0, e)).mul(4.3)).b.mul(0.4));
+      const bw = normalize(vec3(h0.sub(hx).mul(2.6), 1.0, h0.sub(hz).mul(2.6)));
+      // tilt the surface normal by the bump's un-normalized world lean (taken to view space)
+      const tiltView = cameraViewMatrix.mul(vec4(bw.x, 0.0, bw.z, 0.0)).xyz;
+      nrm.assign(normalize(nrm.add(tiltView.mul(bk))));
+    });
+    return nrm;
+  })() as unknown as Node<'vec3'>;
+
+  return cm;
 }
 
-const groundMat = withRock(withGrain(withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 }))));
+const groundMat = withRock(withGrain(withClouds(new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 }))));
 /** Bushes shade smooth (their normals are rounded off in trees.ts). */
-export const plantMatSmooth = withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 }));
+export const plantMatSmooth = withClouds(new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.92 }));
 plantMatSmooth.userData.shared = true;
 

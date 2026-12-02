@@ -5,8 +5,21 @@
  * campus, a plain solid one for the far land. One texture (drawn here), one material, one draw call per variant.
  * The foliage sways a little in the wind.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  attribute,
+  float,
+  Fn,
+  fract,
+  positionLocal,
+  sin,
+  step,
+  uniform,
+  vec3,
+} from 'three/tsl';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { CampusStandardNodeMaterial } from '../atmosphere';
 import { cloudUniforms, col, noise, rng, withClouds, type Paint } from '../kit';
 
 export type TreeKind = 'pine' | 'palm' | 'saguaro' | 'barrel' | 'birch' | 'broadleaf' | 'blob' | 'acacia' | 'shrub' | 'tuft' | 'rock' | 'boulder'
@@ -36,6 +49,7 @@ function leafTexture(): THREE.Texture {
   // (no canvas to draw on, as in the tests' stand-in page: a plain white sheet, the trees are still built)
   const blank = () => {
     leafTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    leafTex.userData.shared = true;
     leafTex.needsUpdate = true;
     return leafTex;
   };
@@ -171,42 +185,43 @@ function leafTexture(): THREE.Texture {
 
 // ── the materials ─────────────────────────────────────────────────────────────────────────────
 /** How strongly the foliage moves (0 with reduced motion). */
-export const treeUniforms = { uTreeSway: { value: 1 } };
-let foliage: THREE.MeshStandardMaterial | null = null;
+export const treeUniforms = { uTreeSway: uniform(1) };
+let foliage: CampusStandardNodeMaterial | null = null;
 /** Every tree and bush: the leaf sheet cut out by its alpha, coloured by the vertices, moved by the wind. */
-export function foliageMaterial(): THREE.MeshStandardMaterial {
+export function foliageMaterial(): CampusStandardNodeMaterial {
   if (foliage) return foliage;
-  const m = new THREE.MeshStandardMaterial({ map: leafTexture(), vertexColors: true, alphaTest: 0.4, roughness: 0.92, metalness: 0 });
-  m.onBeforeCompile = (sh) => {
-    sh.uniforms.uTreeSway = treeUniforms.uTreeSway;
-    sh.uniforms.uCloudTime = cloudUniforms.uCloudTime;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float sway; uniform float uTreeSway; uniform float uCloudTime;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        {
-          // the crown leans with the gusts; the leaf sprays (sway >= 1) flutter on top of that
-          #ifdef USE_INSTANCING
-            vec3 swP = (instanceMatrix * vec4(position, 1.0)).xyz;
-          #else
-            vec3 swP = position;
-          #endif
-          float swA = uCloudTime * 1.15 + swP.x * 0.07 + swP.z * 0.05;
-          float gust = sin(swA) * 0.6 + sin(swA * 2.3 + 1.7) * 0.4;
-          // (the whole part says whether it is a spray, the fraction how far up the tree it is)
-          float lean = fract(sway);
-          float flut = step(1.0, sway) * (0.4 + lean);
-          transformed.x += uTreeSway * (lean * lean * 0.05 * gust + flut * 0.035 * sin(uCloudTime * 3.1 + swP.x * 2.1 + swP.y * 1.3));
-          transformed.z += uTreeSway * (lean * lean * 0.03 * sin(swA * 0.8 + 0.9) + flut * 0.03 * sin(uCloudTime * 2.7 + swP.z * 2.3 + swP.y * 1.9));
-        }`);
-  };
-  m.customProgramCacheKey = () => 'kp-foliage';
+  const m = withClouds(
+    new CampusStandardNodeMaterial({ map: leafTexture(), vertexColors: true, alphaTest: 0.4, roughness: 0.92, metalness: 0 }),
+  );
+  const swayAttr = attribute('sway', 'float');
+  m.positionNode = Fn(() => {
+    // the crown leans with the gusts; the leaf sprays (sway >= 1) flutter on top of that
+    // positionLocal already includes instanceMatrix for InstancedMesh (both main and shadow passes)
+    const swP = positionLocal;
+    const swA = cloudUniforms.uCloudTime.mul(1.15).add(swP.x.mul(0.07)).add(swP.z.mul(0.05));
+    const gust = sin(swA).mul(0.6).add(sin(swA.mul(2.3).add(1.7)).mul(0.4));
+    // (the whole part says whether it is a spray, the fraction how far up the tree it is)
+    const lean = fract(swayAttr);
+    const flut = step(1.0, swayAttr).mul(float(0.4).add(lean));
+    const dx = treeUniforms.uTreeSway.mul(
+      lean.mul(lean).mul(0.05).mul(gust).add(
+        flut.mul(0.035).mul(sin(cloudUniforms.uCloudTime.mul(3.1).add(swP.x.mul(2.1)).add(swP.y.mul(1.3)))),
+      ),
+    );
+    const dz = treeUniforms.uTreeSway.mul(
+      lean.mul(lean).mul(0.03).mul(sin(swA.mul(0.8).add(0.9))).add(
+        flut.mul(0.03).mul(sin(cloudUniforms.uCloudTime.mul(2.7).add(swP.z.mul(2.3)).add(swP.y.mul(1.9)))),
+      ),
+    );
+    return vec3(swP.x.add(dx), swP.y, swP.z.add(dz));
+  })() as unknown as Node<'vec3'>;
   m.userData.shared = true;
-  foliage = withClouds(m);
+  foliage = m;
   return foliage;
 }
-let stone: THREE.MeshStandardMaterial | null = null;
+let stone: CampusStandardNodeMaterial | null = null;
 function stoneMaterial() {
-  stone ??= withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, flatShading: true }));
+  stone ??= withClouds(new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.95, flatShading: true }));
   stone.userData.shared = true;
   return stone;
 }

@@ -5,7 +5,26 @@
  * with joints for the pavements. Junctions get rounded corners, markings stop where a road joins, and a stop
  * line and a zebra crossing sit where people and cars meet.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  abs,
+  attribute,
+  cameraPosition,
+  clamp,
+  diffuseColor,
+  distance,
+  float,
+  floor,
+  fwidth,
+  max,
+  mix,
+  positionWorld,
+  smoothstep,
+  texture,
+  vec3,
+} from 'three/tsl';
+import { CampusStandardNodeMaterial } from '../atmosphere';
 import { withClouds } from '../kit';
 
 export type RoadKind = 'highway' | 'street' | 'lane' | 'pavement';
@@ -68,78 +87,108 @@ function roadNoise() {
 
 /** Half the ribbon's width for a kind (where its gravel rim lies). */
 const half = (p: Paint) => (p.edge > 3 ? 5 : 3);
-const mats = new Map<RoadKind, THREE.MeshStandardMaterial>();
-function roadMaterial(kind: RoadKind) {
+const mats = new Map<RoadKind, CampusStandardNodeMaterial>();
+
+/** A line |x| < w, anti-aliased by its own screen footprint, faded out as it gets thinner than a pixel. */
+function roadLine(x: Node<'float'>, w: number): Node<'float'> {
+  const fw = max(fwidth(x), 1e-4);
+  const a = float(1.0).sub(smoothstep(float(w).sub(fw), float(w).add(fw), abs(x)));
+  return a.mul(clamp(float(w).div(fw), 0.0, 1.0));
+}
+
+function roadDash(v: Node<'float'>, on: number, period: number): Node<'float'> {
+  const ph = v.sub(floor(v.div(period)).mul(period));
+  const fw = max(fwidth(v), 1e-4);
+  return smoothstep(0.0, fw, ph)
+    .mul(float(1.0).sub(smoothstep(float(on).sub(fw), float(on), ph)))
+    .mul(clamp(float(on).div(fw.mul(2.0)), 0.0, 1.0));
+}
+
+function roadMaterial(kind: RoadKind): CampusStandardNodeMaterial {
   const m0 = mats.get(kind);
   if (m0) return m0;
   const p = PAINT[kind];
-  const m = withClouds(new THREE.MeshStandardMaterial({ color: p.base, roughness: kind === 'pavement' ? 0.85 : 0.92, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: kind === 'pavement' ? -6 : -4, side: kind === 'pavement' ? THREE.DoubleSide : THREE.FrontSide }));
-  const tex = roadNoise();
-  const prev = m.onBeforeCompile;
-  const c = (s: string) => { const k = new THREE.Color(s); return `vec3(${k.r.toFixed(4)}, ${k.g.toFixed(4)}, ${k.b.toFixed(4)})`; };
-  m.onBeforeCompile = (sh, r) => {
-    prev?.call(m, sh, r);
-    sh.uniforms.uRoadNoise = { value: tex };
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 road; attribute vec3 marks; varying vec2 vRoad; varying vec3 vMarks; varying vec2 vRoadW;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvRoad = road; vMarks = marks; vRoadW = (modelMatrix * vec4(transformed, 1.0)).xz;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying vec2 vRoad; varying vec3 vMarks; varying vec2 vRoadW; uniform sampler2D uRoadNoise;
-        // a line |x| < w, anti-aliased by its own screen footprint, faded out as it gets thinner than a pixel
-        float roadLine(float x, float w) {
-          float fw = max(fwidth(x), 1e-4);
-          float a = 1.0 - smoothstep(w - fw, w + fw, abs(x));
-          return a * clamp(w / fw, 0.0, 1.0);
-        }
-        float roadDash(float v, float on, float period) {
-          float ph = mod(v, period);
-          float fw = max(fwidth(v), 1e-4);
-          return smoothstep(0.0, fw, ph) * (1.0 - smoothstep(on - fw, on, ph)) * clamp(on / (fw * 2.0), 0.0, 1.0);
-        }`)
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          float u = vRoad.x, v = vRoad.y;
-          vec4 nz = texture2D(uRoadNoise, vRoadW * 0.35);
-          vec4 nc = texture2D(uRoadNoise, vRoadW * 0.021 + 0.31);
-          float far = smoothstep(60.0, 380.0, distance(cameraPosition.xz, vRoadW));
-          vec3 col = diffuseColor.rgb;
-          ${p.gravel ? `
-          // gravel: grit, two worn ruts, grass creeping in at the edges
-          col *= 0.86 + nz.r * 0.28 * (1.0 - far * 0.6);
-          col *= 1.0 - 0.10 * (roadLine(abs(u) - 0.75, 0.32));
-          col = mix(col, vec3(0.43, 0.48, 0.25), smoothstep(1.1, 1.75, abs(u) + (nc.g - 0.5) * 0.6) * 0.7);
-          ` : p.joints ? `
-          // concrete slabs: joints across every ${p.joints} m, a kerb edge line, faint staining
-          col *= 0.94 + nz.r * 0.1 + (nc.g - 0.5) * 0.12;
-          col *= 1.0 - 0.28 * roadLine(mod(v + ${(p.joints / 2).toFixed(2)}, ${p.joints.toFixed(2)}) - ${(p.joints / 2).toFixed(2)}, 0.025) * (1.0 - far);
-          ` : `
-          // asphalt: grit, darker tyre tracks down each lane, lighter sealed patches, dust towards the edges
-          col *= 0.9 + nz.r * 0.16 * (1.0 - far * 0.7);
-          float lane = ${p.edge.toFixed(2)} * 0.5;
-          float tracks = roadLine(abs(abs(u) - lane) - 0.55, 0.28);
-          col *= 1.0 - 0.09 * tracks;
-          col = mix(col, col * 1.18, smoothstep(0.66, 0.74, nc.g) * 0.8);
-          col = mix(col, col * vec3(1.18, 1.12, 1.0), smoothstep(${(p.edge - 0.4).toFixed(2)}, ${(p.edge + 0.6).toFixed(2)}, abs(u)) * 0.5);
-          // sealed cracks: thin dark lines wandering across the lanes (near the camera only)
-          float crk = texture2D(uRoadNoise, vRoadW * 0.047 + 0.63).g;
-          float crkW = max(fwidth(crk), 1e-5);
-          // (in stretches, not rings: only where a second field is high)
-          col *= 1.0 - 0.17 * (1.0 - smoothstep(0.5, 1.5, abs(crk - 0.5) / crkW)) * smoothstep(0.5, 0.62, nc.b + nc.r * 0.5) * (1.0 - smoothstep(18.0, 55.0, distance(cameraPosition.xz, vRoadW)));
-          // the ragged edge: loose gravel where the asphalt meets the verge
-          float rim = smoothstep(${(half(p) - 0.42).toFixed(2)}, ${(half(p) - 0.1).toFixed(2)}, abs(u) + (nz.r - 0.5) * 0.3 + (nc.r - 0.5) * 0.2);
-          col = mix(col, vec3(0.42, 0.39, 0.34) * (0.75 + nz.b * 0.5), rim * 0.85);
-          float worn = 0.78 + nz.g * 0.3;
-          float edgeL = roadLine(u + ${p.edge.toFixed(2)}, ${p.edgeW.toFixed(3)}) * vMarks.x;
-          float edgeR = roadLine(u - ${p.edge.toFixed(2)}, ${p.edgeW.toFixed(3)}) * vMarks.z;
-          col = mix(col, ${c(p.edgeCol)} * worn, clamp(edgeL + edgeR, 0.0, 1.0));
-          ${p.centre ? `float cl = roadLine(u, 0.08) * roadDash(v, ${p.dash[0].toFixed(1)}, ${(p.dash[0] + p.dash[1]).toFixed(1)}) * vMarks.y;
-          col = mix(col, ${c(p.lineCol)} * worn, cl);` : ''}
-          `}
-          diffuseColor.rgb = col;
-        }`);
+  const m = withClouds(
+    new CampusStandardNodeMaterial({
+      color: p.base,
+      roughness: kind === 'pavement' ? 0.85 : 0.92,
+      metalness: 0,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: kind === 'pavement' ? -6 : -4,
+      side: kind === 'pavement' ? THREE.DoubleSide : THREE.FrontSide,
+    }),
+  );
+  const noiseNode = texture(roadNoise());
+  const vRoad = attribute('road', 'vec2').toVarying('vRoad');
+  const vMarks = attribute('marks', 'vec3').toVarying('vMarks');
+  const edgeColor = new THREE.Color(p.edgeCol);
+  const lineColor = new THREE.Color(p.lineCol);
+
+  const prevDiffuseHook = m.diffuseColorHook;
+  m.diffuseColorHook = (builder) => {
+    prevDiffuseHook?.(builder);
+    const u = vRoad.x;
+    const v = vRoad.y;
+    const vRoadW = positionWorld.xz;
+    const nz = noiseNode.sample(vRoadW.mul(0.35));
+    const nc = noiseNode.sample(vRoadW.mul(0.021).add(0.31));
+    const dist = distance(cameraPosition.xz, vRoadW);
+    const far = smoothstep(60.0, 380.0, dist);
+    let col: Node<'vec3'> = diffuseColor.rgb;
+
+    if (p.gravel) {
+      // gravel: grit, two worn ruts, grass creeping in at the edges
+      col = col.mul(float(0.86).add(nz.r.mul(0.28).mul(float(1.0).sub(far.mul(0.6)))));
+      col = col.mul(float(1.0).sub(roadLine(abs(u).sub(0.75), 0.32).mul(0.1)));
+      col = mix(
+        col,
+        vec3(0.43, 0.48, 0.25),
+        smoothstep(1.1, 1.75, abs(u).add(nc.g.sub(0.5).mul(0.6))).mul(0.7),
+      );
+    } else if (p.joints) {
+      // concrete slabs: joints across every p.joints m, a kerb edge line, faint staining
+      col = col.mul(float(0.94).add(nz.r.mul(0.1)).add(nc.g.sub(0.5).mul(0.12)));
+      const halfJ = p.joints / 2;
+      const vj = v.add(halfJ);
+      const jx = vj.sub(floor(vj.div(p.joints)).mul(p.joints)).sub(halfJ);
+      col = col.mul(float(1.0).sub(roadLine(jx, 0.025).mul(0.28).mul(float(1.0).sub(far))));
+    } else {
+      // asphalt: grit, darker tyre tracks down each lane, lighter sealed patches, dust towards the edges
+      col = col.mul(float(0.9).add(nz.r.mul(0.16).mul(float(1.0).sub(far.mul(0.7)))));
+      const lane = p.edge * 0.5;
+      const tracks = roadLine(abs(abs(u).sub(lane)).sub(0.55), 0.28);
+      col = col.mul(float(1.0).sub(tracks.mul(0.09)));
+      col = mix(col, col.mul(1.18), smoothstep(0.66, 0.74, nc.g).mul(0.8));
+      col = mix(col, col.mul(vec3(1.18, 1.12, 1.0)), smoothstep(p.edge - 0.4, p.edge + 0.6, abs(u)).mul(0.5));
+      // sealed cracks: thin dark lines wandering across the lanes (near the camera only)
+      const crk = noiseNode.sample(vRoadW.mul(0.047).add(0.63)).g;
+      const crkW = max(fwidth(crk), 1e-5);
+      // (in stretches, not rings: only where a second field is high)
+      const crkMask = float(1.0).sub(smoothstep(0.5, 1.5, abs(crk.sub(0.5)).div(crkW)));
+      const crkFade = float(1.0).sub(smoothstep(18.0, 55.0, dist));
+      col = col.mul(
+        float(1.0).sub(crkMask.mul(0.17).mul(smoothstep(0.5, 0.62, nc.b.add(nc.r.mul(0.5)))).mul(crkFade)),
+      );
+      // the ragged edge: loose gravel where the asphalt meets the verge
+      const rim = smoothstep(
+        half(p) - 0.42,
+        half(p) - 0.1,
+        abs(u).add(nz.r.sub(0.5).mul(0.3)).add(nc.r.sub(0.5).mul(0.2)),
+      );
+      col = mix(col, vec3(0.42, 0.39, 0.34).mul(float(0.75).add(nz.b.mul(0.5))), rim.mul(0.85));
+      const worn = float(0.78).add(nz.g.mul(0.3));
+      const edgeL = roadLine(u.add(p.edge), p.edgeW).mul(vMarks.x);
+      const edgeR = roadLine(u.sub(p.edge), p.edgeW).mul(vMarks.z);
+      col = mix(col, vec3(edgeColor.r, edgeColor.g, edgeColor.b).mul(worn), clamp(edgeL.add(edgeR), 0.0, 1.0));
+      if (p.centre) {
+        const cl = roadLine(u, 0.08).mul(roadDash(v, p.dash[0], p.dash[0] + p.dash[1])).mul(vMarks.y);
+        col = mix(col, vec3(lineColor.r, lineColor.g, lineColor.b).mul(worn), cl);
+      }
+    }
+    diffuseColor.rgb.assign(col);
   };
-  m.customProgramCacheKey = () => 'road-' + kind;
+
   m.userData.shared = true;
   mats.set(kind, m);
   return m;
@@ -331,10 +380,10 @@ function fan(kind: RoadKind, pos: number[], road: number[], marks: number[], n: 
 }
 
 /** White paint laid on a road: a stop line or a zebra crossing (stripes across a road running along `dir`). */
-let paintMat: THREE.MeshStandardMaterial | null = null;
+let paintMat: CampusStandardNodeMaterial | null = null;
 export function paintMesh(h: H, at: [number, number], dir: [number, number], kind: 'stop' | 'zebra', roadW: number): THREE.Mesh {
   if (!paintMat) {
-    paintMat = withClouds(new THREE.MeshStandardMaterial({ color: '#ebe6dc', roughness: 0.7, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -8 }));
+    paintMat = withClouds(new CampusStandardNodeMaterial({ color: '#ebe6dc', roughness: 0.7, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -8 }));
     paintMat.userData.shared = true;
   }
   const m = paintMat;

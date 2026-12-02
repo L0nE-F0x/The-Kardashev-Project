@@ -5,7 +5,28 @@
  * laid on a world grid (each cell's clump hashed from the cell), so it never swims as the camera moves, and it
  * thins out at its rim instead of ending in a line.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, NodeBuilder } from 'three/webgpu';
+import {
+  cos,
+  distance,
+  float,
+  If,
+  instanceColor,
+  max,
+  normalLocal,
+  normalViewGeometry,
+  positionGeometry,
+  positionLocal,
+  referenceAttribute,
+  sin,
+  smoothstep,
+  transformNormal,
+  uniform,
+  vec2,
+  vec4,
+} from 'three/tsl';
+import { CampusStandardNodeMaterial } from '../atmosphere';
 import { cloudUniforms, col, withClouds, type Paint } from '../kit';
 
 type H = (x: number, z: number) => number;
@@ -69,49 +90,109 @@ export function clumpGeometry(n = 12, seed = 1, height = 0.62, SEG = 3): THREE.B
 }
 
 /** Fade uniforms for the camera patch: clumps shrink away towards the rim (r <= 0: off). */
-export const grassFade = { uGrassC: { value: new THREE.Vector2() }, uGrassR: { value: 0 } };
+export const grassFade = { uGrassC: uniform(new THREE.Vector2()), uGrassR: uniform(0) };
 
-/** Wind in the plants: the higher a vertex, the more it sways (instanced: phase from the instance's place). */
-export function withSway<M extends THREE.MeshStandardMaterial>(m: M, amount = 0.08, fade = false): M {
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev?.call(m, sh, r);
-    sh.uniforms.uCloudTime = cloudUniforms.uCloudTime;
-    if (fade) Object.assign(sh.uniforms, grassFade);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', `#include <common>\nuniform float uCloudTime;${fade ? '\nuniform vec2 uGrassC; uniform float uGrassR;' : ''}`)
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        {
-          vec3 iw = vec3(0.0);
-          #ifdef USE_INSTANCING
-            iw = instanceMatrix[3].xyz;
-          #endif
-          ${fade ? `if (uGrassR > 0.0) { float e = distance(iw.xz, uGrassC) / uGrassR; transformed *= 1.0 - smoothstep(0.4, 1.0, e); }` : ''}
-          float hgt = max(transformed.y, 0.0);
-          float gust = 0.6 + 0.4 * sin(uCloudTime * 0.37 + iw.x * 0.021 + iw.z * 0.013);
-          float ph = uCloudTime * 1.9 + iw.x * 0.31 + iw.z * 0.23;
-          float bend = hgt * hgt * ${amount.toFixed(3)} * gust;
-          transformed.x += (sin(ph) * 0.8 + sin(ph * 2.3 + 1.7) * 0.25) * bend;
-          transformed.z += (cos(ph * 0.8) * 0.5) * bend;
-        }`);
-  };
-  const key = m.customProgramCacheKey?.bind(m);
-  m.customProgramCacheKey = () => (key ? key() : '') + `-sway${amount}${fade ? 'f' : ''}`;
-  return m;
+/** Campus standard material with instanced local-space wind sway and optional camera-patch rim fade. */
+class CampusSwayNodeMaterial extends CampusStandardNodeMaterial {
+  swayAmount = 0.08;
+  swayFade = false;
+
+  static override get type(): string {
+    return 'CampusSwayNodeMaterial';
+  }
+
+  override setupPosition(builder: NodeBuilder): Node<'vec3'> {
+    const obj = builder.object as THREE.InstancedMesh;
+    const isInstanced = !!(
+      obj &&
+      obj.isInstancedMesh &&
+      obj.instanceMatrix &&
+      obj.instanceMatrix.isInstancedBufferAttribute
+    );
+    const local = positionGeometry.toVar();
+    if (isInstanced) {
+      const im = referenceAttribute('instanceMatrix', 'mat4') as unknown as Node<'mat4'>;
+      const iw = im.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+      if (this.swayFade) {
+        If(grassFade.uGrassR.greaterThan(0.0), () => {
+          const e = distance(iw.xz, grassFade.uGrassC).div(max(grassFade.uGrassR, 1e-4));
+          local.mulAssign(float(1.0).sub(smoothstep(0.4, 1.0, e)));
+        });
+      }
+      const hgt = max(local.y, 0.0);
+      const gust = float(0.6).add(
+        sin(cloudUniforms.uCloudTime.mul(0.37).add(iw.x.mul(0.021)).add(iw.z.mul(0.013))).mul(0.4),
+      );
+      const ph = cloudUniforms.uCloudTime.mul(1.9).add(iw.x.mul(0.31)).add(iw.z.mul(0.23));
+      const bend = hgt.mul(hgt).mul(this.swayAmount).mul(gust);
+      local.x.addAssign(sin(ph).mul(0.8).add(sin(ph.mul(2.3).add(1.7)).mul(0.25)).mul(bend));
+      local.z.addAssign(cos(ph.mul(0.8)).mul(0.5).mul(bend));
+
+      positionLocal.assign(im.mul(vec4(local, 1.0)).xyz);
+      if (builder.geometry?.hasAttribute('normal')) {
+        normalLocal.assign(transformNormal(normalLocal, im));
+      }
+      if (obj.instanceColor !== null) {
+        instanceColor.assign(referenceAttribute('instanceColor', 'vec3'));
+      }
+    } else {
+      if (this.swayFade) {
+        If(grassFade.uGrassR.greaterThan(0.0), () => {
+          const e = distance(vec2(0.0, 0.0), grassFade.uGrassC).div(max(grassFade.uGrassR, 1e-4));
+          local.mulAssign(float(1.0).sub(smoothstep(0.4, 1.0, e)));
+        });
+      }
+      const hgt = max(local.y, 0.0);
+      const gust = float(0.6).add(sin(cloudUniforms.uCloudTime.mul(0.37)).mul(0.4));
+      const ph = cloudUniforms.uCloudTime.mul(1.9);
+      const bend = hgt.mul(hgt).mul(this.swayAmount).mul(gust);
+      local.x.addAssign(sin(ph).mul(0.8).add(sin(ph.mul(2.3).add(1.7)).mul(0.25)).mul(bend));
+      local.z.addAssign(cos(ph.mul(0.8)).mul(0.5).mul(bend));
+      positionLocal.assign(local);
+    }
+    return positionLocal as unknown as Node<'vec3'>;
+  }
+
+  override customProgramCacheKey(): string {
+    return `${super.customProgramCacheKey()}|sway:${this.swayAmount}:${this.swayFade ? 1 : 0}`;
+  }
+
+  override copy(source: THREE.Material): this {
+    super.copy(source);
+    if ('swayAmount' in source && typeof (source as CampusSwayNodeMaterial).swayAmount === 'number') {
+      this.swayAmount = (source as CampusSwayNodeMaterial).swayAmount;
+    }
+    if ('swayFade' in source && typeof (source as CampusSwayNodeMaterial).swayFade === 'boolean') {
+      this.swayFade = (source as CampusSwayNodeMaterial).swayFade;
+    }
+    return this;
+  }
 }
 
-const grassMats: Partial<Record<'patch' | 'carpet', THREE.MeshStandardMaterial>> = {};
+/** Wind in the plants: the higher a vertex, the more it sways (instanced: phase from the instance's place). */
+export function withSway(
+  m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial,
+  amount = 0.08,
+  fade = false,
+): CampusStandardNodeMaterial {
+  const sm = m instanceof CampusSwayNodeMaterial ? m : new CampusSwayNodeMaterial().copy(m);
+  sm.swayAmount = amount;
+  sm.swayFade = fade;
+  return sm;
+}
+
+const grassMats: Partial<Record<'patch' | 'carpet', CampusStandardNodeMaterial>> = {};
 /** The grass material (double-sided blades, vertex colours × each clump's colour, wind); the patch's thins at its rim. */
-export function grassMaterial(kind: 'patch' | 'carpet' = 'carpet') {
+export function grassMaterial(kind: 'patch' | 'carpet' = 'carpet'): CampusStandardNodeMaterial {
   const m0 = grassMats[kind];
   if (m0) return m0;
-  const m = withSway(withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, side: THREE.DoubleSide })), 0.32, kind === 'patch');
-  // both faces of a blade light alike (three flips a double-sided normal on the back face, which leaves half the blades black)
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev.call(m, sh, r);
-    sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>', THREE.ShaderChunk.normal_fragment_begin.replace('gl_FrontFacing ? 1.0 : - 1.0', '1.0'));
-  };
+  const m = withSway(
+    withClouds(new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.92, side: THREE.DoubleSide })),
+    0.32,
+    kind === 'patch',
+  );
+  // both faces of a blade light alike (avoid Three.js back-face normal flip so back-facing blades don't darken)
+  m.normalNode = normalViewGeometry;
   m.userData.shared = true;
   grassMats[kind] = m;
   return m;

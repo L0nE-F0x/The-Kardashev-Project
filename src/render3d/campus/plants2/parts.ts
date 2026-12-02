@@ -4,8 +4,28 @@
  * through a Kit (bevelled, hand-painted, one mesh per group); the moving bits (fans, plumes) are
  * collected in an `Anim` the piece updates.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, NodeBuilder } from 'three/webgpu';
+import {
+  cameraViewMatrix,
+  diffuseColor,
+  float,
+  Fn,
+  materialEmissive,
+  max,
+  mix,
+  normalize,
+  normalView,
+  normalWorldGeometry,
+  positionWorld,
+  smoothstep,
+  step,
+  texture,
+  vec2,
+  vec3,
+} from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { CampusPhysicalLightingModel, CampusStandardNodeMaterial } from '../../atmosphere';
 import { cloudUniforms, col, glowMat, grainTexture, Kit, lightPool, poolMat, withClouds, type BoxOpts, type Paint } from '../../kit';
 import { Plume, sign, type PlumeOpts } from '../../fx';
 import type { Env } from '../../pieces';
@@ -52,28 +72,14 @@ export const coolPool = poolMat('#cfeee8', 0.45);
  * the shell, well under the lit windows' level, never a glowing tower. (The lamp field lights only the first few
  * metres above the ground; this carries the wash on up.)
  */
-function floodlit(reach: number, k = 0.26) {
+function floodlit(reach: number, k = 0.26): CampusStandardNodeMaterial {
   const m = withClouds(glowMat('#ffd9b0', 0));
   m.vertexColors = true;
   m.color.set(0xffffff);
   m.roughness = 0.88;
   m.userData.nightOnly = k;
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev.call(m, sh, r);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying float vFloodY;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvFloodY = (modelMatrix * vec4(transformed, 1.0)).y;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vFloodY;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        {
-          float fl = 1.0 - smoothstep(0.4, ${reach.toFixed(1)}, vFloodY);
-          totalEmissiveRadiance *= diffuseColor.rgb * fl * fl;
-        }`);
-  };
-  const key = m.customProgramCacheKey.bind(m);
-  m.customProgramCacheKey = () => key() + '-flood' + reach;
+  const fl = float(1.0).sub(smoothstep(0.4, reach, positionWorld.y));
+  m.emissiveNode = materialEmissive.mul(diffuseColor.rgb).mul(fl).mul(fl);
   return m;
 }
 /** Floodlit shells by height: the big towers, the old tower and the big containment, the old containment. */
@@ -96,44 +102,85 @@ export function floodRing(k: Kit, lamps: Kit, g: THREE.Object3D, x: number, z: n
 const beaconBase = glowMat('red3', 0.2);
 const beaconGeo = new THREE.SphereGeometry(0.24, 8, 6);
 
+/** Physical lighting model extending campus atmosphere with a soft specular cap on rippled still water. */
+class RippledPhysicalLightingModel extends CampusPhysicalLightingModel {
+  readonly specInvCap: number;
+
+  constructor(hasAtmo: boolean, hasClouds: boolean, specInvCap: number) {
+    super(hasAtmo, hasClouds);
+    this.specInvCap = specInvCap;
+  }
+
+  override indirect(builder: NodeBuilder): void {
+    super.indirect(builder);
+    const reflectedLight = (builder.context as { reflectedLight: { directSpecular: Node<'vec3'> } }).reflectedLight;
+    // the sun on the ripples: a soft bright sheen, never a white-out (it levels off at 1 / specInvCap)
+    const ds = max(reflectedLight.directSpecular, 0.0);
+    reflectedLight.directSpecular.assign(ds.div(vec3(1.0).add(ds.mul(this.specInvCap))));
+  }
+}
+
+class CampusRippledNodeMaterial extends CampusStandardNodeMaterial {
+  specCap = 0.2;
+
+  static override get type(): string {
+    return 'CampusRippledNodeMaterial';
+  }
+
+  override setupLightingModel(builder?: NodeBuilder): THREE.PhysicalLightingModel {
+    const hasAtmo = !!builder && (builder as NodeBuilder & { fogNode?: Node | null }).fogNode != null && this.fog === true;
+    const hasClouds = this.hasClouds || this.userData.clouds === true;
+    return new RippledPhysicalLightingModel(hasAtmo, hasClouds, 1 / Math.max(this.specCap, 1e-4));
+  }
+
+  override customProgramCacheKey(): string {
+    return `${super.customProgramCacheKey()}|ripple:${this.specCap}`;
+  }
+
+  override copy(source: THREE.Material): this {
+    super.copy(source);
+    if ('specCap' in source && typeof (source as CampusRippledNodeMaterial).specCap === 'number') {
+      this.specCap = (source as CampusRippledNodeMaterial).specCap;
+    }
+    return this;
+  }
+}
+
 /**
  * Still water is never a mirror-flat sheet: small ripples (two layers of the shared grain sliding over each other,
  * looked up by world position, so any level surface takes them) break the sun's glint into a soft, shifting path
  * instead of one hard-edged white patch, and the glint itself is levelled off below the bloom (a pond in a model
  * is not a mirror for the sun). Only faces that look up are ruffled (a pool's box has sides).
  */
-function rippled<M extends THREE.MeshStandardMaterial>(m: M, amp = 0.3, cap = 0.2): M {
-  const u = { uRipGrain: { value: grainTexture() }, uRipTime: cloudUniforms.uCloudTime };
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev.call(m, sh, r);
-    Object.assign(sh.uniforms, u);
-    // vCloudXZ (withClouds) is the fragment's world x, z
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform sampler2D uRipGrain; uniform float uRipTime;')
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          vec2 rp1 = mat2(0.866, 0.5, -0.5, 0.866) * vCloudXZ, rp2 = mat2(0.342, -0.94, 0.94, 0.342) * vCloudXZ;
-          vec2 rg = (texture2D(uRipGrain, rp1 * 0.047 + vec2(uRipTime * 0.013, uRipTime * 0.007)).rg - 0.5)
-            + (texture2D(uRipGrain, rp2 * 0.19 - vec2(uRipTime * 0.021, -uRipTime * 0.015)).rg - 0.5) * 0.6;
-          vec3 ripN = normalize((viewMatrix * vec4(normalize(vec3(rg.x * ${amp.toFixed(3)}, 1.0, rg.y * ${amp.toFixed(3)})), 0.0)).xyz);
-          float ripUp = step(0.9, inverseTransformDirection(normal, viewMatrix).y);
-          normal = normalize(mix(normal, ripN, ripUp));
-        }`)
-      // the sun on the ripples: a soft bright sheen, never a white-out (it levels off at ${cap.toFixed(2)})
-      .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
-        reflectedLight.directSpecular = reflectedLight.directSpecular / (1.0 + reflectedLight.directSpecular * ${(1 / cap).toFixed(3)});`);
-  };
-  const key = m.customProgramCacheKey.bind(m);
-  m.customProgramCacheKey = () => key() + '-ripple';
-  return m;
+function rippled(
+  m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial,
+  amp = 0.3,
+  cap = 0.2,
+): CampusStandardNodeMaterial {
+  const rm = m instanceof CampusRippledNodeMaterial ? m : new CampusRippledNodeMaterial().copy(m);
+  rm.specCap = cap;
+  const grainNode = texture(grainTexture());
+  const uRipTime = cloudUniforms.uCloudTime;
+  const baseNormal = rm.normalNode ? vec3(rm.normalNode as Node<'vec3'>) : normalView;
+  rm.normalNode = Fn(() => {
+    const wx = positionWorld.x;
+    const wz = positionWorld.z;
+    const rp1 = vec2(wx.mul(0.866).sub(wz.mul(0.5)), wx.mul(0.5).add(wz.mul(0.866)));
+    const rp2 = vec2(wx.mul(0.342).add(wz.mul(0.94)), wx.mul(-0.94).add(wz.mul(0.342)));
+    const rg = grainNode.sample(rp1.mul(0.047).add(vec2(uRipTime.mul(0.013), uRipTime.mul(0.007)))).rg.sub(0.5)
+      .add(grainNode.sample(rp2.mul(0.19).sub(vec2(uRipTime.mul(0.021), uRipTime.mul(-0.015)))).rg.sub(0.5).mul(0.6));
+    const ripN = normalize(vec3(rg.x.mul(amp), 1.0, rg.y.mul(amp))).transformDirection(cameraViewMatrix);
+    const ripUp = step(0.9, normalWorldGeometry.y);
+    return normalize(mix(baseNormal, ripN, ripUp));
+  })() as unknown as Node<'vec3'>;
+  return rm;
 }
 
 /** Water: blue-green and a touch glossy (the only shiny thing besides glass). */
-export const lakeMat = rippled(withClouds(new THREE.MeshStandardMaterial({ color: col('#2f6f86'), roughness: 0.22, metalness: 0.12 })));
-export const riverMat = withClouds(new THREE.MeshStandardMaterial({ color: col('#3a8590'), roughness: 0.2, metalness: 0.1 }));
+export const lakeMat = rippled(withClouds(new CampusStandardNodeMaterial({ color: col('#2f6f86'), roughness: 0.22, metalness: 0.12 })));
+export const riverMat = withClouds(new CampusStandardNodeMaterial({ color: col('#3a8590'), roughness: 0.2, metalness: 0.1 }));
 /** Glazing with a little sheen (vertex coloured). */
-export const glassMat = withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.32, metalness: 0.15 }));
+export const glassMat = withClouds(new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.32, metalness: 0.15 }));
 
 /** A sign that is lit at night (fx.sign is plain paint: dark after sunset); by day it is the same painted panel. */
 export function litSign(text: string, w: number, fg: Paint, bg: Paint | null, k = 0.75) {

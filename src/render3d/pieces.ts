@@ -2,8 +2,11 @@
  * Code-built pieces: the things that repeat, grow with the sim or move. Each matches the Meshy
  * house style (bevelled boxes, matte hand-painted colour, the game's palette).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { UniformNode } from 'three/webgpu';
+import { uniform } from 'three/tsl';
 import { col, glowMat, Kit, lightPool, paintMat, poolMat, rng, withClouds, type Paint } from './kit';
+import { withCutPlane } from './tsl/clip';
 import { hasModel, loadModels, model } from './models';
 import { waterMaterial } from './campus/water';
 import { plantField, type Placement } from './campus/trees';
@@ -204,61 +207,10 @@ export function siteClutter(w: number, d: number, seed = 1) {
   return kit.build();
 }
 
-// A building cut at the height it has reached. Cut by a plain clip plane, a wall has no thickness: seen from above,
-// a half-built hall was a paper box. So the cut is drawn here (it replaces three's clipping chunk; shadows keep
-// the plain clip, which is right for them). The view ray through a pixel crosses the cut somewhere; where that
-// crossing lies within a wall's thickness of the surface the pixel shows, the pixel is the wall's top:
-// - the near wall: its face just above the cut is kept, as cap, where the ray goes on into the wall below the cut;
-// - the far wall: its inside below the cut is cap where the ray entered the cut just inside its outer face.
-// Everything else seen from inside is bare structure, and the cap is lit as a level surface. Every value is
-// defined for every pixel (WebKit turns undefined GLSL into NaN): the derivatives come first, before any discard;
-// the divisions are guarded.
+// A building cut at the height it has reached: `withCutPlane` (tsl/clip.ts) draws a 0.35 m thick wall cap
+// and bare interior in TSL while shadows keep the plain world-space plane clip.
 const CUT_T = 0.35;
-const CUT_GLSL = /* glsl */ `
-bool cutCap = false, cutBare = false;
-#if NUM_CLIPPING_PLANES > 0
-{
-  vec3 cutP = - vClipPosition;
-  vec3 cutN = cross( dFdx( cutP ), dFdy( cutP ) );
-  float cutL = length( cutN );
-  cutN = cutL > 1e-12 ? cutN / cutL : vec3( 0.0, 0.0, 1.0 );
-  vec4 cutPl = clippingPlanes[ 0 ];
-  float cutD = dot( cutPl.xyz, cutP ) + cutPl.w;
-  vec3 cutRay = isOrthographic ? vec3( 0.0, 0.0, - 1.0 ) : cutP / max( length( cutP ), 1e-6 );
-  float cutDen = dot( cutPl.xyz, cutRay );
-  cutDen = abs( cutDen ) > 1e-4 ? cutDen : 1e-4;
-  float cutDepth = ( gl_FrontFacing ? 1.0 : - 1.0 ) * dot( cutRay, cutN ) * cutD / cutDen;
-  // (and not too far along the face: a face seen edge-on, a rib's side, would otherwise cap a long way up)
-  float cutAlong = abs( cutD / cutDen ) * sqrt( max( 1.0 - cutDen * cutDen, 0.0 ) );
-  bool cutEye = cutPl.w < 0.0;
-  float cutTilt = abs( dot( cutN, cutPl.xyz ) );
-  bool cutTop = cutEye && cutTilt < 0.6 && cutDepth > 0.0 && cutDepth < ${CUT_T.toFixed(2)} && cutAlong < ${(CUT_T * 1.6).toFixed(2)};
-  if ( cutD < 0.0 ) {
-    // (only an upright face: a pipe's shoulder above the cut is not a wall standing on it)
-    if ( ! ( gl_FrontFacing && cutTop && cutTilt < 0.25 ) ) discard;
-    cutCap = true;
-  } else if ( ! gl_FrontFacing ) {
-    if ( cutTop ) cutCap = true; else cutBare = true;
-  }
-}
-#endif
-`;
-
-function cutShader(fs: string): string {
-  if (!fs.includes('#include <clipping_planes_fragment>')) return fs;
-  return fs
-    .replace('#include <clipping_planes_fragment>', CUT_GLSL)
-    .replace('#include <color_fragment>', `#include <color_fragment>
-	if ( cutCap ) diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.40, 0.39, 0.36 ), 0.55 );
-	else if ( cutBare ) diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.22, 0.215, 0.21 ), 0.82 );`)
-    .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n\tif ( cutCap || cutBare ) roughnessFactor = 0.92;')
-    .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n\tif ( cutCap || cutBare ) metalnessFactor = 0.0;')
-    .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-	#if NUM_CLIPPING_PLANES > 0
-	if ( cutCap ) normal = - clippingPlanes[ 0 ].xyz;
-	#endif`)
-    .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n\tif ( cutCap || cutBare ) totalEmissiveRadiance = vec3( 0.0 );');
-}
+const cutState = new WeakMap<THREE.Mesh, { orig: THREE.Material; cutMat: THREE.Material; planeU: UniformNode<'vec4'> }>();
 
 /**
  * Clip everything in obj above world height y (null = no clip). Gives the meshes their own materials.
@@ -272,30 +224,27 @@ export function clipAbove(obj: THREE.Object3D, y: number | null, below = false) 
     const m = o as THREE.Mesh;
     if (m.isMesh) {
       if (y === null) {
-        if (m.userData.ownMat) {
-          m.material = m.userData.ownMat.orig;
-          delete m.userData.ownMat;
+        const rec = cutState.get(m);
+        if (rec) {
+          m.material = rec.orig;
+          rec.cutMat.dispose();
+          cutState.delete(m);
         }
       } else {
-        if (!m.userData.ownMat) {
+        let rec = cutState.get(m);
+        if (!rec) {
           const orig = m.material as THREE.Material;
-          const c = orig.clone();
-          // keep the material's own shader hooks (the palette on Meshy models, grain, clouds), and draw the cut as
-          // a real one (CUT_GLSL): walls with a top as thick as a wall, the inside bare
-          const hook = orig.onBeforeCompile;
-          c.onBeforeCompile = (sh, r) => {
-            hook.call(orig, sh, r);
-            sh.fragmentShader = cutShader(sh.fragmentShader);
-          };
-          c.customProgramCacheKey = () => orig.customProgramCacheKey() + '|cut2';
-          const plane = below ? new THREE.Plane(new THREE.Vector3(0, 1, 0), -y) : new THREE.Plane(new THREE.Vector3(0, -1, 0), y);
-          c.clippingPlanes = [plane];
-          c.clipShadows = true;
-          c.side = THREE.DoubleSide;
-          m.material = c;
-          m.userData.ownMat = { orig, plane };
+          const cloned = orig.clone();
+          delete cloned.userData.shared;
+          const planeU = uniform(new THREE.Vector4(0, below ? 1 : -1, 0, below ? -y : y));
+          const cutMat = withCutPlane(cloned, planeU, CUT_T);
+          if (cutMat !== cloned) cloned.dispose();
+          delete cutMat.userData.shared;
+          m.material = cutMat;
+          rec = { orig, cutMat, planeU };
+          cutState.set(m, rec);
         }
-        (m.userData.ownMat.plane as THREE.Plane).constant = below ? -y : y;
+        rec.planeU.value.set(0, below ? 1 : -1, 0, below ? -y : y);
       }
     }
     for (const c of o.children) walk(c);
@@ -1103,8 +1052,6 @@ export function cow(seed: number) {
         if (!d) {
           const c = src.clone();
           c.color.setRGB(0.3, 0.27, 0.26);
-          c.onBeforeCompile = src.onBeforeCompile;
-          c.customProgramCacheKey = src.customProgramCacheKey;
           c.userData.shared = true;
           cowDark!.set(src, d = c);
         }

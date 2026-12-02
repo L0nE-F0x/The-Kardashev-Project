@@ -5,11 +5,47 @@
  * haze follow the sun's altitude; the shadows its true direction (the camera looks north, so a southern site's
  * noon sun stands in front of you). Weather dims the sun and greys the sky.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  abs,
+  atan,
+  cameraProjectionMatrix,
+  clamp,
+  dot,
+  exp,
+  float,
+  floor,
+  Fn,
+  fract,
+  If,
+  length,
+  max,
+  mix as tslMix,
+  modelViewMatrix,
+  normalize,
+  positionGeometry,
+  pow,
+  screenDPR,
+  sin,
+  smoothstep,
+  step,
+  uniform,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { cloudUniforms, col, glowMats, mix, poolMats, rng } from '../kit';
 import { quality } from '../quality';
-import { atmo } from '../atmosphere';
+import { atmo, createCampusFogNode } from '../atmosphere';
+import { createSpriteField, pointSizeToSpriteScale } from '../tsl/sprites';
 import { cachedEarthTextures, cloudMaterial, earthMaterial } from '../globe/earth';
+
+type SunHandle = THREE.Material & {
+  u?: { sunDir: { value: THREE.Vector3 } };
+  uniforms?: { sunDir: { value: THREE.Vector3 } };
+};
+const sunDirOf = (m: THREE.Material) => ((m as SunHandle).u ?? (m as SunHandle).uniforms)!.sunDir.value;
 
 interface Key {
   alt: number;
@@ -56,99 +92,175 @@ function sample(alt: number): Sample {
 
 export type Weather = 'clear' | 'cloudy' | 'rain' | 'snow' | 'dust';
 
-const DOME_VS = /* glsl */ `varying vec3 vP;
-void main() { vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position.z = gl_Position.w; }`;
-
-const DOME_FS = /* glsl */ `
-uniform vec3 top; uniform vec3 hor; uniform float skyI;
-uniform vec3 sunDir; uniform vec3 sunCol; uniform vec3 glowCol; uniform float sunDisc;
-uniform vec3 moonDir; uniform float moonK;
-uniform float stars; uniform float starFloor; uniform float time; uniform float aurora;
-uniform sampler2D tNoise;
-// x: cover 0..1, y: opacity, z: how dark the bases are, w: drift
-uniform vec4 cloud; uniform vec3 cloudLit; uniform vec3 cloudDark;
-varying vec3 vP;
-
-float hash3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
-float cloudN(vec2 uv) {
-  return texture2D(tNoise, uv).r * 0.56 + texture2D(tNoise, uv * 2.7 + 0.31).r * 0.29 + texture2D(tNoise, uv * 6.3 + 0.67).r * 0.15;
+function makeSkyUniforms() {
+  return {
+    top: uniform(new THREE.Color()),
+    hor: uniform(new THREE.Color()),
+    skyI: uniform(1),
+    sunDir: uniform(new THREE.Vector3(0, 1, 0)),
+    sunCol: uniform(new THREE.Color()),
+    glowCol: uniform(new THREE.Color()),
+    sunDisc: uniform(1),
+    moonDir: uniform(new THREE.Vector3(0, 1, 0)),
+    moonK: uniform(0),
+    stars: uniform(0),
+    starFloor: uniform(-0.05),
+    time: uniform(0),
+    aurora: uniform(0),
+    // x: cover 0..1, y: opacity, z: how dark the bases are, w: drift
+    cloud: uniform(new THREE.Vector4(0.4, 1, 0.5, 0.0016)),
+    cloudLit: uniform(new THREE.Color()),
+    cloudDark: uniform(new THREE.Color()),
+  };
 }
-void main() {
-  vec3 d = normalize(vP);
-  float y = d.y;
-  float up = clamp(y, 0.0, 1.0);
-  // the gradient: the horizon band is thin, the zenith colour comes quickly
-  vec3 c = mix(hor, top, 1.0 - pow(1.0 - up, 5.0));
-  float cs = max(dot(d, sunDir), 0.0);
-  float low = 1.0 - smoothstep(0.0, 0.55, up);
-  // light scattered round the sun: a wide warm wash low down, a tight bright halo
-  c = c * skyI + glowCol * (pow(cs, 5.0) * 0.42 * low + pow(cs, 40.0) * 0.5 + pow(cs, 400.0) * 1.2);
-  float cover = 0.0;
-  if (y > 0.0 && cloud.y > 0.0) {
-    // a flat layer seen from below, curved a little so it reaches the horizon gently
-    vec2 uv = d.xz / (y + 0.16) * 0.085 + vec2(time * cloud.w, time * cloud.w * 0.37);
-    float n = cloudN(uv);
-    float edge = mix(0.66, 0.36, cloud.x);
-    cover = smoothstep(edge - 0.03, edge + 0.1, n);
-    // thicker toward the sun = in its own shade; thin edges catch the light
-    vec2 toSun = normalize(sunDir.xz + vec2(1e-4)) * 0.035;
-    float shade = clamp((cloudN(uv + toSun) - n) * 5.0 + 0.5 + (n - edge) * 2.2 * cloud.z, 0.0, 1.0);
-    vec3 cc = mix(cloudLit, cloudDark, shade);
-    cc += sunCol * 0.02 * pow(cs, 12.0) * (1.0 - shade);
-    cover *= cloud.y * smoothstep(0.0, 0.16, y);
-    // far clouds sink into the haze
-    cc = mix(hor * skyI, cc, smoothstep(0.02, 0.3, y) * 0.85 + 0.15);
-    c = mix(c, cc, cover);
-  }
-  float clear = 1.0 - cover;
-  if (stars > 0.01 && y > starFloor) {
-    // stars: one in a few cells of a fine grid on the sphere, twinkling; a faint band of the Milky Way
-    vec3 p = d * 190.0; vec3 ip = floor(p); vec3 fp = fract(p) - 0.5;
-    float h = hash3(ip);
-    float mag = pow(fract(h * 91.7), 6.0);
-    float tw = 0.75 + 0.25 * sin(time * (1.5 + h * 3.0) + h * 40.0);
-    float star = step(0.9, h) * smoothstep(0.26, 0.0, length(fp + (vec3(fract(h * 7.1), fract(h * 13.3), fract(h * 23.7)) - 0.5) * 0.5)) * (0.25 + mag * 2.6) * tw;
-    vec3 tint = mix(vec3(0.75, 0.84, 1.0), vec3(1.0, 0.86, 0.7), fract(h * 57.0));
-    vec3 axis = normalize(vec3(0.35, 0.5, -0.8));
-    float ba = dot(d, axis) * 3.4, band = exp(-ba * ba);
-    float mw = band * (0.35 + 0.65 * texture2D(tNoise, d.xz * 0.9 + d.y * 0.5).r) * texture2D(tNoise, d.zy * 2.3 + 0.2).r;
-    c += (tint * star + vec3(0.42, 0.5, 0.78) * mw * 0.16) * stars * clear * smoothstep(starFloor, starFloor + 0.17, y);
-  }
-  if (aurora > 0.01 && y > 0.02 && d.z < 0.4) {
-    // the northern lights: curtains whose hems wander along the northern sky; each is a row of fine rays, bright
-    // at the hem and fading far up, green below and violet above
-    float az = atan(d.x, abs(d.x) + abs(d.z) > 1e-7 ? -d.z : 1.0);
-    vec3 acc = vec3(0.0);
-    for (int i = 0; i < 3; i++) {
-      float fi = float(i);
-      float hem = 0.07 + fi * 0.075 + 0.05 * texture2D(tNoise, vec2(az * (0.19 + fi * 0.05) + time * (0.004 - fi * 0.003), 0.37 + fi * 0.21)).r
-        + 0.02 * sin(az * (4.0 + fi * 2.0) + time * 0.17 + fi * 2.1);
-      float e = y - hem;
-      float rays = texture2D(tNoise, vec2(az * (2.1 + fi * 0.9) + fi * 0.37, time * 0.012)).r * texture2D(tNoise, vec2(az * (6.3 + fi) + 0.5, time * 0.02 + fi * 0.3)).g;
-      rays = pow(clamp(rays * 2.4, 0.0, 1.0), 2.6);
-      // a bright hem, and rays standing on it: the brighter the ray, the higher it reaches
-      float up2 = max(e, 0.0);
-      float cur = smoothstep(-0.006, 0.002, e) * (exp(-up2 * 34.0) * 0.22 + rays * exp(-up2 * (4.0 + 10.0 * (1.0 - rays)))) * (1.0 - fi * 0.28);
-      acc += mix(vec3(0.14, 1.0, 0.48), vec3(0.62, 0.26, 1.0), smoothstep(0.03, 0.3, e)) * cur;
-    }
-    c += acc * aurora * clear * smoothstep(0.4, -0.25, d.z) * 0.3;
-  }
-  if (moonK > 0.01) {
-    float cm = dot(d, moonDir);
-    float disc = smoothstep(0.99962, 0.99974, cm);
-    // a hint of maria so it isn't a flat disc
-    float mare = texture2D(tNoise, (d.xy - moonDir.xy) * 9.0 + 0.5).r;
-    c += (vec3(0.9, 0.93, 1.0) * disc * (2.1 + (mare - 0.5) * 1.6) + vec3(0.35, 0.45, 0.8) * (pow(max(cm, 0.0), 900.0) * 0.5 + pow(max(cm, 0.0), 60.0) * 0.07)) * moonK * clear;
-  }
-  // the sun itself: far over 1, so it blooms
-  c += sunCol * smoothstep(0.99986, 0.99993, cs) * sunDisc * clear;
-  // under the horizon: the haze the far land fades into (the same sum as the fog's)
-  // (not where the sky goes all the way round: off the Moon there is no far land)
-  if (y < 0.0 && starFloor > -1.0) c = mix(c, hor * skyI + glowCol * pow(cs, 5.0) * 0.42, smoothstep(0.0, -0.02, y));
-  gl_FragColor = vec4(c, 1.0);
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}`;
+type SkyUniforms = ReturnType<typeof makeSkyUniforms>;
+
+function hash3(pIn: Node<'vec3'>): Node<'float'> {
+  const p = fract(pIn.mul(0.3183099).add(0.1)).mul(17.0);
+  return fract(p.x.mul(p.y).mul(p.z).mul(p.x.add(p.y).add(p.z)));
+}
+
+/** Sample the shared tileable cloud noise at mip 0 (always WGSL-uniformity safe inside branches). */
+function noise0(uv: Node<'vec2'>) {
+  return cloudUniforms.uCloudTex.sample(uv).level(float(0));
+}
+
+function cloudN(uv: Node<'vec2'>): Node<'float'> {
+  return noise0(uv).r.mul(0.56)
+    .add(noise0(uv.mul(2.7).add(0.31)).r.mul(0.29))
+    .add(noise0(uv.mul(6.3).add(0.67)).r.mul(0.15));
+}
+
+function createSkyDomeMaterial(u: SkyUniforms): THREE.MeshBasicNodeMaterial {
+  const mat = new THREE.MeshBasicNodeMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+
+  // Pin dome safely inside the far plane for both WebGPU [0, 1] and WebGL2 [-1, 1] clip depth.
+  const clip = cameraProjectionMatrix.mul(modelViewMatrix).mul(vec4(positionGeometry, 1.0));
+  mat.vertexNode = vec4(clip.xy, clip.w.mul(0.99999), clip.w);
+
+  const vP = normalize(positionGeometry).toVarying('vSkyDir');
+
+  mat.colorNode = Fn(() => {
+    const d = normalize(vP);
+    const y = d.y;
+    const up = clamp(y, 0.0, 1.0);
+    // the gradient: the horizon band is thin, the zenith colour comes quickly
+    const gradT = float(1.0).sub(pow(max(float(1.0).sub(up), 0.0), 5.0));
+    const c = tslMix(u.hor, u.top, gradT).toVar();
+    const cs = max(dot(d, u.sunDir), 0.0);
+    const low = float(1.0).sub(smoothstep(0.0, 0.55, up));
+    // light scattered round the sun: a wide warm wash low down, a tight bright halo
+    const scatter = pow(cs, 5.0).mul(0.42).mul(low)
+      .add(pow(cs, 40.0).mul(0.5))
+      .add(pow(cs, 400.0).mul(1.2));
+    c.assign(c.mul(u.skyI).add(u.glowCol.mul(scatter)));
+
+    const cover = float(0.0).toVar();
+    If(y.greaterThan(0.0).and(u.cloud.y.greaterThan(0.0)), () => {
+      // a flat layer seen from below, curved a little so it reaches the horizon gently
+      const uv = d.xz.div(y.add(0.16)).mul(0.085)
+        .add(vec2(u.time.mul(u.cloud.w), u.time.mul(u.cloud.w).mul(0.37)));
+      const n = cloudN(uv);
+      const edge = tslMix(0.66, 0.36, u.cloud.x);
+      const cov = smoothstep(edge.sub(0.03), edge.add(0.1), n);
+      // thicker toward the sun = in its own shade; thin edges catch the light
+      const sunXZ = u.sunDir.xz;
+      const sunXZLen = length(sunXZ);
+      const toSun = sunXZLen.greaterThan(1e-4).select(sunXZ.div(max(sunXZLen, 1e-4)), vec2(1.0, 0.0)).mul(0.035);
+      const shade = clamp(
+        cloudN(uv.add(toSun)).sub(n).mul(5.0).add(0.5).add(n.sub(edge).mul(2.2).mul(u.cloud.z)),
+        0.0,
+        1.0,
+      );
+      const cc = tslMix(u.cloudLit, u.cloudDark, shade)
+        .add(u.sunCol.mul(0.02).mul(pow(cs, 12.0)).mul(float(1.0).sub(shade)))
+        .toVar();
+      cover.assign(cov.mul(u.cloud.y).mul(smoothstep(0.0, 0.16, y)));
+      // far clouds sink into the haze
+      cc.assign(tslMix(u.hor.mul(u.skyI), cc, smoothstep(0.02, 0.3, y).mul(0.85).add(0.15)));
+      c.assign(tslMix(c, cc, cover));
+    });
+
+    const clear = float(1.0).sub(cover);
+    If(u.stars.greaterThan(0.01).and(y.greaterThan(u.starFloor)), () => {
+      // stars: one in a few cells of a fine grid on the sphere, twinkling; a faint band of the Milky Way
+      const p = d.mul(190.0);
+      const ip = floor(p);
+      const fp = fract(p).sub(0.5);
+      const h = hash3(ip);
+      const mag = pow(fract(h.mul(91.7)), 6.0);
+      const tw = float(0.75).add(sin(u.time.mul(float(1.5).add(h.mul(3.0))).add(h.mul(40.0))).mul(0.25));
+      const jitter = vec3(fract(h.mul(7.1)), fract(h.mul(13.3)), fract(h.mul(23.7))).sub(0.5).mul(0.5);
+      const starDot = float(1.0).sub(smoothstep(0.0, 0.26, length(fp.add(jitter))));
+      const star = step(0.9, h).mul(starDot).mul(float(0.25).add(mag.mul(2.6))).mul(tw);
+      const tint = tslMix(vec3(0.75, 0.84, 1.0), vec3(1.0, 0.86, 0.7), fract(h.mul(57.0)));
+      const axis = normalize(vec3(0.35, 0.5, -0.8));
+      const ba = dot(d, axis).mul(3.4);
+      const band = exp(ba.mul(ba).negate());
+      const mw = band
+        .mul(float(0.35).add(noise0(d.xz.mul(0.9).add(d.y.mul(0.5))).r.mul(0.65)))
+        .mul(noise0(d.zy.mul(2.3).add(0.2)).r);
+      const horizonFade = smoothstep(u.starFloor, u.starFloor.add(0.17), y);
+      c.addAssign(tint.mul(star).add(vec3(0.42, 0.5, 0.78).mul(mw).mul(0.16)).mul(u.stars).mul(clear).mul(horizonFade));
+    });
+
+    If(u.aurora.greaterThan(0.01).and(y.greaterThan(0.02)).and(d.z.lessThan(0.4)), () => {
+      // the northern lights: curtains whose hems wander along the northern sky; each is a row of fine rays, bright
+      // at the hem and fading far up, green below and violet above
+      const safeNegZ = abs(d.x).add(abs(d.z)).greaterThan(1e-7).select(d.z.negate(), float(1.0));
+      const az = atan(d.x, safeNegZ);
+      const acc = vec3(0.0).toVar();
+      for (let i = 0; i < 3; i++) {
+        const fi = i;
+        const hemNoise = noise0(vec2(az.mul(0.19 + fi * 0.05).add(u.time.mul(0.004 - fi * 0.003)), 0.37 + fi * 0.21)).r;
+        const hem = float(0.07 + fi * 0.075)
+          .add(hemNoise.mul(0.05))
+          .add(sin(az.mul(4.0 + fi * 2.0).add(u.time.mul(0.17)).add(fi * 2.1)).mul(0.02));
+        const e = y.sub(hem);
+        const r1 = noise0(vec2(az.mul(2.1 + fi * 0.9).add(fi * 0.37), u.time.mul(0.012))).r;
+        const r2 = noise0(vec2(az.mul(6.3 + fi).add(0.5), u.time.mul(0.02).add(fi * 0.3))).g;
+        const rays = pow(clamp(r1.mul(r2).mul(2.4), 0.0, 1.0), 2.6);
+        const up2 = max(e, 0.0);
+        const cur = smoothstep(-0.006, 0.002, e)
+          .mul(exp(up2.mul(-34.0)).mul(0.22).add(rays.mul(exp(up2.mul(float(4.0).add(float(1.0).sub(rays).mul(10.0))).negate()))))
+          .mul(1.0 - fi * 0.28);
+        acc.addAssign(tslMix(vec3(0.14, 1.0, 0.48), vec3(0.62, 0.26, 1.0), smoothstep(0.03, 0.3, e)).mul(cur));
+      }
+      const northMask = float(1.0).sub(smoothstep(-0.25, 0.4, d.z));
+      c.addAssign(acc.mul(u.aurora).mul(clear).mul(northMask).mul(0.3));
+    });
+
+    If(u.moonK.greaterThan(0.01), () => {
+      const cm = dot(d, u.moonDir);
+      const disc = smoothstep(0.99962, 0.99974, cm);
+      // a hint of maria so it isn't a flat disc
+      const mare = noise0(d.xy.sub(u.moonDir.xy).mul(9.0).add(0.5)).r;
+      const cmPos = max(cm, 0.0);
+      const moonBody = vec3(0.9, 0.93, 1.0).mul(disc).mul(float(2.1).add(mare.sub(0.5).mul(1.6)));
+      const moonGlow = vec3(0.35, 0.45, 0.8).mul(pow(cmPos, 900.0).mul(0.5).add(pow(cmPos, 60.0).mul(0.07)));
+      c.addAssign(moonBody.add(moonGlow).mul(u.moonK).mul(clear));
+    });
+
+    // the sun itself: far over 1, so it blooms
+    c.addAssign(u.sunCol.mul(smoothstep(0.99986, 0.99993, cs)).mul(u.sunDisc).mul(clear));
+
+    // under the horizon: the haze the far land fades into (the same sum as the fog's)
+    // (not where the sky goes all the way round: off the Moon there is no far land)
+    If(y.lessThan(0.0).and(u.starFloor.greaterThan(-1.0)), () => {
+      const hazeMix = float(1.0).sub(smoothstep(-0.02, 0.0, y));
+      const hazeCol = u.hor.mul(u.skyI).add(u.glowCol.mul(pow(cs, 5.0).mul(0.42)));
+      c.assign(tslMix(c, hazeCol, hazeMix));
+    });
+
+    return c;
+  })() as unknown as Node<'vec3'>;
+
+  return mat;
+}
 
 export class CampusSky {
   readonly sun = new THREE.DirectionalLight(0xffffff, 3);
@@ -156,13 +268,7 @@ export class CampusSky {
   /** Kept for callers that add to it; the clouds themselves are painted on the dome. */
   readonly clouds = new THREE.Group();
   private dome: THREE.Mesh;
-  private uni = {
-    top: { value: new THREE.Color() }, hor: { value: new THREE.Color() }, skyI: { value: 1 },
-    sunDir: { value: new THREE.Vector3(0, 1, 0) }, sunCol: { value: new THREE.Color() }, glowCol: { value: new THREE.Color() }, sunDisc: { value: 1 },
-    moonDir: { value: new THREE.Vector3(0, 1, 0) }, moonK: { value: 0 },
-    stars: { value: 0 }, starFloor: { value: -0.05 }, time: { value: 0 }, aurora: { value: 0 }, tNoise: cloudUniforms.uCloudTex,
-    cloud: { value: new THREE.Vector4(0.4, 1, 0.5, 0.0016) }, cloudLit: { value: new THREE.Color() }, cloudDark: { value: new THREE.Color() },
-  };
+  private uni: SkyUniforms = makeSkyUniforms();
   night = 0;
   /** What the camera should expose for (the scene hands it to the post look). */
   exposure = 1;
@@ -177,7 +283,7 @@ export class CampusSky {
     this.lunar = mode === 'lunar' || mode === 'space' || mode === 'asteroid';
     this.dome = new THREE.Mesh(
       new THREE.SphereGeometry(3000, 48, 24),
-      new THREE.ShaderMaterial({ side: THREE.BackSide, depthWrite: false, fog: false, uniforms: this.uni, vertexShader: DOME_VS, fragmentShader: DOME_FS }),
+      createSkyDomeMaterial(this.uni),
     );
     this.dome.renderOrder = -1;
     this.dome.frustumCulled = false;
@@ -192,6 +298,7 @@ export class CampusSky {
     this.uni.cloud.value.set(cover, this.lunar || mode === 'habitat' ? 0 : 1, weather === 'rain' || weather === 'snow' ? 1 : 0.55, extra.still ? 0 : 0.0016);
     this.fog = new THREE.Fog(0xffffff, 380, 1900);
     scene.fog = this.fog;
+    scene.fogNode = createCampusFogNode(this.fog);
     if (this.lunar && mode !== 'asteroid') {
       // the Earth hangs in the black: low over the Moon's horizon, big beside the yards
       const big = mode === 'space' && extra.place !== 'ring';
@@ -201,13 +308,14 @@ export class CampusSky {
       if (tex) {
         // the real Earth (the globe's textures), lit from the side so its night half shows its cities
         const mat = earthMaterial(tex, 1440, 720);
-        mat.uniforms.sunDir.value.set(0.8, 0.25, 0.55).normalize();
+        sunDirOf(mat).set(0.8, 0.25, 0.55).normalize();
         mat.fog = false;
         const earth = new THREE.Mesh(new THREE.SphereGeometry(er, 64, 32), mat);
         earth.position.copy(pos);
         earth.rotation.set(0.3, 2.2, 0);
         const cm = cloudMaterial(tex);
-        cm.uniforms.sunDir.value.copy(mat.uniforms.sunDir.value);
+        sunDirOf(cm).copy(sunDirOf(mat));
+        cm.fog = false;
         const clouds = new THREE.Mesh(new THREE.SphereGeometry(er * 1.01, 64, 32), cm);
         clouds.position.copy(pos);
         clouds.rotation.copy(earth.rotation);
@@ -227,14 +335,24 @@ export class CampusSky {
       // the swarm glitters in a band round the sun
       const r2 = rng(17);
       const n = Math.round(200 + (extra.swarm ?? 0) * 160);
-      const pts: number[] = [];
+      const pts = new Float32Array(n * 3);
       for (let i = 0; i < n; i++) {
         const a = (r2() - 0.5) * 2.4 + 0.4, y = Math.sin(a * 2) * 0.08 + (r2() - 0.5) * 0.05 + 0.25;
-        pts.push(Math.sin(a) * 2700, y * 2700, -Math.cos(a) * 2700);
+        pts[i * 3] = Math.sin(a) * 2700;
+        pts[i * 3 + 1] = y * 2700;
+        pts[i * 3 + 2] = -Math.cos(a) * 2700;
       }
-      const sg2 = new THREE.BufferGeometry();
-      sg2.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-      scene.add(new THREE.Points(sg2, new THREE.PointsMaterial({ color: 0xfbd46e, size: 2, sizeAttenuation: false, transparent: true, opacity: 0.85, fog: false, depthWrite: false })));
+      const swarm = createSpriteField({
+        count: n,
+        positions: pts,
+        scaleNode: pointSizeToSpriteScale(screenDPR.mul(2.0)),
+        sizeAttenuation: false,
+        color: 0xfbd46e,
+        opacity: 0.85,
+        fog: false,
+        depthWrite: false,
+      });
+      scene.add(swarm.mesh);
     }
   }
 

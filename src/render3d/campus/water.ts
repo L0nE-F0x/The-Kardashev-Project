@@ -4,7 +4,31 @@
  * where it meets the beach. Small waves ruffle the surface (the sun and the moon glint on them), and it mirrors the
  * sky more the lower you look across it (the atmosphere's own sky reflection, as on any smooth surface).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  attribute,
+  cameraPosition,
+  cameraViewMatrix,
+  diffuseColor,
+  distance,
+  exp,
+  float,
+  Fn,
+  materialRoughness,
+  max,
+  mix,
+  normalize,
+  positionWorld,
+  property,
+  sin,
+  smoothstep,
+  texture,
+  uniform,
+  vec2,
+  vec3,
+} from 'three/tsl';
+import { CampusStandardNodeMaterial } from '../atmosphere';
 import { cloudUniforms, col, grainTexture, withClouds, type Paint } from '../kit';
 
 /** The sheet runs out to here beyond the ground's edge (the haze takes it long before). */
@@ -45,47 +69,54 @@ export function waterGeometry(xs: number[], zs: number[], heights: Float32Array,
 }
 
 /** `shallow` over the sand, `deep` further out. */
-export function waterMaterial(shallow: Paint, deep: Paint): THREE.MeshStandardMaterial {
-  const m = withClouds(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.16, metalness: 0 }));
-  const u = { uWShallow: { value: col(shallow) }, uWDeep: { value: col(deep) }, uGrain: { value: grainTexture() }, uWTime: cloudUniforms.uCloudTime };
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev.call(m, sh, r);
-    Object.assign(sh.uniforms, u);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float aDepth; varying float vWDepth; varying vec3 vWPos;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvWDepth = aDepth; vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying float vWDepth; varying vec3 vWPos;
-        uniform vec3 uWShallow; uniform vec3 uWDeep; uniform sampler2D uGrain; uniform float uWTime;
-        float wFoam;`)
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          float d = max(vWDepth, 0.0);
-          diffuseColor.rgb = mix(uWShallow, uWDeep, 1.0 - exp(-d * 0.3));
-          // foam: a line that breathes in and out along the shore, broken up by the grain
-          float n = texture2D(uGrain, vWPos.xz * 0.07 + vec2(uWTime * 0.021, uWTime * 0.013)).r;
-          float reach = 0.42 + 0.16 * sin(uWTime * 0.7 + vWPos.x * 0.11 + vWPos.z * 0.07);
-          wFoam = smoothstep(reach, reach * 0.35, vWDepth + (n - 0.5) * 0.5) * smoothstep(-0.5, -0.1, vWDepth);
-          wFoam = max(wFoam, smoothstep(0.66, 0.74, n) * smoothstep(2.2, 0.3, vWDepth) * 0.45);
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.96, 0.96), wFoam * 0.85);
-        }`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          // three layers of ripples sliding over each other, each turned a different way so the noise's own repeat
-          // never lines up; they flatten with distance (no stripes or sparkle toward the horizon)
-          float wd = distance(vWPos, cameraPosition);
-          float amp = 0.5 / (1.0 + wd * 0.004 + wd * wd * 0.00002);
-          vec2 p1 = mat2(0.866, 0.5, -0.5, 0.866) * vWPos.xz, p2 = mat2(0.342, -0.94, 0.94, 0.342) * vWPos.xz, p3 = mat2(-0.643, 0.766, -0.766, -0.643) * vWPos.xz;
-          vec2 g = (texture2D(uGrain, p1 * 0.0213 + vec2(uWTime * 0.011, uWTime * 0.006)).rg - 0.5)
-            + (texture2D(uGrain, p2 * 0.0871 - vec2(uWTime * 0.017, -uWTime * 0.012)).rg - 0.5) * 0.6
-            + (texture2D(uGrain, p3 * 0.293 + vec2(-uWTime * 0.031, uWTime * 0.023)).gr - 0.5) * 0.3;
-          normal = normalize((viewMatrix * vec4(normalize(vec3(g.x * amp, 1.0, g.y * amp)), 0.0)).xyz);
-        }`)
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.9, wFoam);');
+export function waterMaterial(shallow: Paint, deep: Paint): CampusStandardNodeMaterial {
+  const m = withClouds(new CampusStandardNodeMaterial({ color: 0xffffff, roughness: 0.16, metalness: 0 }));
+  const uWShallow = uniform(col(shallow).clone());
+  const uWDeep = uniform(col(deep).clone());
+  const grainNode = texture(grainTexture());
+  const uWTime = cloudUniforms.uCloudTime;
+  const vWDepth = attribute('aDepth', 'float').toVarying('vWDepth');
+  const wFoamProp = property('float', 'kpWaterFoam') as unknown as Node<'float'>;
+
+  const prevDiffuseHook = m.diffuseColorHook;
+  m.diffuseColorHook = (builder) => {
+    prevDiffuseHook?.(builder);
+    const d = max(vWDepth, 0.0);
+    const base = mix(uWShallow, uWDeep, float(1.0).sub(exp(d.mul(-0.3))));
+    // foam: a line that breathes in and out along the shore, broken up by the grain
+    const n = grainNode.sample(positionWorld.xz.mul(0.07).add(vec2(uWTime.mul(0.021), uWTime.mul(0.013)))).r;
+    const reach = float(0.42).add(
+      sin(uWTime.mul(0.7).add(positionWorld.x.mul(0.11)).add(positionWorld.z.mul(0.07))).mul(0.16),
+    );
+    const shore = float(1.0)
+      .sub(smoothstep(reach.mul(0.35), reach, vWDepth.add(n.sub(0.5).mul(0.5))))
+      .mul(smoothstep(-0.5, -0.1, vWDepth));
+    const open = smoothstep(0.66, 0.74, n)
+      .mul(float(1.0).sub(smoothstep(0.3, 2.2, vWDepth)))
+      .mul(0.45);
+    const foam = max(shore, open);
+    wFoamProp.assign(foam);
+    diffuseColor.rgb.assign(mix(base, vec3(0.93, 0.96, 0.96), foam.mul(0.85)));
   };
-  const key = m.customProgramCacheKey.bind(m);
-  m.customProgramCacheKey = () => key() + '-water';
+
+  m.roughnessNode = mix(materialRoughness, float(0.9), wFoamProp);
+
+  m.normalNode = Fn(() => {
+    // three layers of ripples sliding over each other, each turned a different way so the noise's own repeat
+    // never lines up; they flatten with distance (no stripes or sparkle toward the horizon)
+    const wd = distance(positionWorld, cameraPosition);
+    const amp = float(0.5).div(float(1.0).add(wd.mul(0.004)).add(wd.mul(wd).mul(0.00002)));
+    const wx = positionWorld.x;
+    const wz = positionWorld.z;
+    const p1 = vec2(wx.mul(0.866).sub(wz.mul(0.5)), wx.mul(0.5).add(wz.mul(0.866)));
+    const p2 = vec2(wx.mul(0.342).add(wz.mul(0.94)), wx.mul(-0.94).add(wz.mul(0.342)));
+    const p3 = vec2(wx.mul(-0.643).sub(wz.mul(0.766)), wx.mul(0.766).sub(wz.mul(0.643)));
+    const g = grainNode.sample(p1.mul(0.0213).add(vec2(uWTime.mul(0.011), uWTime.mul(0.006)))).rg.sub(0.5)
+      .add(grainNode.sample(p2.mul(0.0871).sub(vec2(uWTime.mul(0.017), uWTime.mul(-0.012)))).rg.sub(0.5).mul(0.6))
+      .add(grainNode.sample(p3.mul(0.293).add(vec2(uWTime.mul(-0.031), uWTime.mul(0.023)))).gr.sub(0.5).mul(0.3));
+    const worldN = normalize(vec3(g.x.mul(amp), 1.0, g.y.mul(amp)));
+    return worldN.transformDirection(cameraViewMatrix);
+  })() as unknown as Node<'vec3'>;
+
   return m;
 }
