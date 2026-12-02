@@ -48,25 +48,74 @@ export function mergeFeatureSwitch(commandLine, switchName, feature) {
   commandLine.appendSwitch(switchName, merged);
 }
 
+/** True when an environment toggle is explicitly enabled (`1` or `true`). */
+function envFlag(value) {
+  return value === '1' || value === 'true';
+}
+
+/** True when `env` indicates a Wayland desktop session. */
+function isWaylandSession(env) {
+  return Boolean(env.WAYLAND_DISPLAY?.trim()) || String(env.XDG_SESSION_TYPE ?? '').trim().toLowerCase() === 'wayland';
+}
+
+/**
+ * True when the current Linux switches/environment would select Wayland Ozone.
+ * Chromium's Wayland Ozone backend (`wayland_surface_factory.cc`) is incompatible with Vulkan
+ * (`--use-angle=vulkan` + `enable-features=Vulkan`) and produces a transparent invisible window.
+ */
+function wouldUseWaylandOzone(commandLine, env) {
+  const ozonePlatform = String(commandLine.getSwitchValue?.('ozone-platform') ?? '').trim().toLowerCase();
+  if (ozonePlatform) return ozonePlatform === 'wayland';
+
+  const ozoneHint = String(commandLine.getSwitchValue?.('ozone-platform-hint') ?? '').trim().toLowerCase();
+  if (ozoneHint) {
+    if (ozoneHint === 'wayland') return true;
+    if (ozoneHint === 'auto') return !env.DISPLAY?.trim() || isWaylandSession(env);
+    return false;
+  }
+
+  return isWaylandSession(env) && !env.DISPLAY?.trim();
+}
+
+/**
+ * True when Vulkan/WebGPU is wanted on Linux (before automatic Ozone platform selection).
+ * Excludes non-Linux, `KP_NO_VULKAN=1/true`, `KP_WAYLAND=1/true`, explicit software/Vulkan-disable
+ * switches, and explicit Wayland Ozone switches.
+ */
+function wantsLinuxVulkan(commandLine, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'linux') return false;
+  if (envFlag(env.KP_NO_VULKAN) || envFlag(env.KP_WAYLAND)) return false;
+
+  // Respect explicit software-rendering, safe-mode, or Vulkan-disable flags.
+  if (commandLine.hasSwitch('disable-gpu') || commandLine.hasSwitch('disable-vulkan')) return false;
+  const useGl = String(commandLine.getSwitchValue?.('use-gl') ?? '').trim().toLowerCase();
+  const useAngle = String(commandLine.getSwitchValue?.('use-angle') ?? '').trim().toLowerCase();
+  if (useGl === 'swiftshader' || useAngle === 'swiftshader') return false;
+  const disabledFeatures = splitFeatures(commandLine.getSwitchValue?.('disable-features'));
+  if (disabledFeatures.some((f) => matchesFeature(f, 'Vulkan'))) return false;
+
+  const ozonePlatform = String(commandLine.getSwitchValue?.('ozone-platform') ?? '').trim().toLowerCase();
+  if (ozonePlatform === 'wayland') return false;
+  const ozoneHint = String(commandLine.getSwitchValue?.('ozone-platform-hint') ?? '').trim().toLowerCase();
+  if (!ozonePlatform && ozoneHint === 'wayland') return false;
+
+  return true;
+}
+
 /**
  * Enable Vulkan on Linux desktops and Steam Deck (RADV / NVIDIA) so Electron 45 / Chromium 156
  * exposes hardware WebGPU without `--enable-unsafe-webgpu` (which would trap fallback on CPU SwiftShader).
  *
  * - Windows & macOS already get hardware WebGPU (D3D12 / Metal) + WebGL2 fallback out of the box.
- * - Opt out on Linux via `KP_NO_VULKAN=1` (or `KP_NO_VULKAN=true`) or explicit software/safe-mode switches.
+ * - Never combines Vulkan with Wayland Ozone (Chromium's `wayland_surface_factory.cc` rejects Vulkan
+ *   on Wayland and produces a transparent window): skips Vulkan when `--ozone-platform=wayland`,
+ *   `KP_WAYLAND=1/true`, or `ozone-platform-hint=auto` would select Wayland.
+ * - Opt out on Linux via `KP_NO_VULKAN=1/true`, `KP_WAYLAND=1/true`, or explicit software/safe-mode switches.
  * - Preserves any pre-existing `use-angle` value and merges `Vulkan` into `enable-features`.
  */
 export function applyLinuxVulkanSwitches(commandLine, { platform = process.platform, env = process.env } = {}) {
-  if (platform !== 'linux') return false;
-  if (env.KP_NO_VULKAN === '1' || env.KP_NO_VULKAN === 'true') return false;
-
-  // Respect explicit software-rendering, safe-mode, or Vulkan-disable flags.
-  if (commandLine.hasSwitch('disable-gpu') || commandLine.hasSwitch('disable-vulkan')) return false;
-  const useGl = String(commandLine.getSwitchValue?.('use-gl') ?? '').toLowerCase();
-  const useAngle = String(commandLine.getSwitchValue?.('use-angle') ?? '').toLowerCase();
-  if (useGl === 'swiftshader' || useAngle === 'swiftshader') return false;
-  const disabledFeatures = splitFeatures(commandLine.getSwitchValue?.('disable-features'));
-  if (disabledFeatures.some((f) => matchesFeature(f, 'Vulkan'))) return false;
+  if (!wantsLinuxVulkan(commandLine, { platform, env })) return false;
+  if (wouldUseWaylandOzone(commandLine, env)) return false;
 
   if (!commandLine.hasSwitch('use-angle')) {
     commandLine.appendSwitch('use-angle', 'vulkan');
@@ -87,17 +136,31 @@ export function applyEngineSwitches(commandLine, { platform = process.platform, 
   commandLine.appendSwitch('ignore-gpu-blocklist');
   commandLine.appendSwitch('enable-gpu-rasterization');
 
-  if (platform === 'linux' && !commandLine.hasSwitch('ozone-platform') && !commandLine.hasSwitch('ozone-platform-hint')) {
-    // Under Steam / Steam Deck Gamescope, X11/XWayland lets Steam's Shift+Tab overlay hook cleanly;
-    // standalone desktop launches use native Wayland on Wayland compositors (crisp fractional scaling) and X11 on X11.
-    if (isSteam && env.DISPLAY && !env.KP_WAYLAND) {
-      commandLine.appendSwitch('ozone-platform', 'x11');
-    } else {
-      commandLine.appendSwitch('ozone-platform-hint', 'auto');
-    }
-  }
+  if (platform === 'linux') {
+    const hasExplicitOzone = commandLine.hasSwitch('ozone-platform') || commandLine.hasSwitch('ozone-platform-hint');
+    const hasDisplay = Boolean(env.DISPLAY?.trim());
+    const wantWayland = envFlag(env.KP_WAYLAND);
+    const vulkanWanted = wantsLinuxVulkan(commandLine, { platform, env });
 
-  applyLinuxVulkanSwitches(commandLine, { platform, env });
+    if (!hasExplicitOzone) {
+      if (vulkanWanted && hasDisplay) {
+        // Chromium's Wayland Ozone backend is incompatible with Vulkan (`wayland_surface_factory.cc`),
+        // producing a transparent invisible window. Route through X11/XWayland when `DISPLAY` is available
+        // so both X11 and Wayland desktops (Hyprland, GNOME, KDE, Steam Deck) get hardware Vulkan WebGPU
+        // (and Steam's Shift+Tab overlay hooks cleanly too).
+        commandLine.appendSwitch('ozone-platform', 'x11');
+      } else if (!vulkanWanted && isSteam && hasDisplay && !wantWayland) {
+        // Under Steam / Steam Deck Gamescope with Vulkan disabled, X11/XWayland still lets Steam's overlay hook cleanly.
+        commandLine.appendSwitch('ozone-platform', 'x11');
+      } else {
+        // Pure Wayland without XWayland (`!DISPLAY`), explicit `KP_WAYLAND`, or `KP_NO_VULKAN` on standalone desktop:
+        // let Ozone auto-select and skip Vulkan below so Wayland never gets combined with Vulkan.
+        commandLine.appendSwitch('ozone-platform-hint', 'auto');
+      }
+    }
+
+    applyLinuxVulkanSwitches(commandLine, { platform, env });
+  }
 }
 
 /**
