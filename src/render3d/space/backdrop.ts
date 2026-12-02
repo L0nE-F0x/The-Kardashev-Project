@@ -4,65 +4,108 @@
  * at infinity (drawn from directions only, at the far plane), dim enough that the UI's text and the
  * scene's own lights always win.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  acos,
+  cameraProjectionMatrix,
+  clamp,
+  cubeTexture,
+  exp,
+  float,
+  Fn,
+  instancedBufferAttribute,
+  length,
+  max,
+  mix,
+  modelViewMatrix,
+  normalize,
+  positionGeometry,
+  pow,
+  screenSize,
+  smoothstep,
+  uniform,
+  uv,
+  varyingProperty,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { rng } from '../kit';
 import { quality } from '../quality';
-import { NOISE, OUTPUT } from './glsl';
+import { createInstancedQuadGeometry } from '../tsl/sprites';
+import { fbm } from './glsl';
 
 /** Star tints from hot to cool (most stars you can see are white to yellow). */
 const TINTS: [number, number, number, number][] = [
   [0.68, 0.78, 1.0, 0.16], [0.86, 0.91, 1.0, 0.22], [1.0, 0.98, 0.94, 0.26], [1.0, 0.91, 0.72, 0.2], [1.0, 0.76, 0.52, 0.11], [1.0, 0.58, 0.42, 0.05],
 ];
 
-const skyVS = /* glsl */ `
-  varying vec3 vDir;
-  void main(){
-    vDir = position;
-    // a direction, not a place: the camera's position never moves the sky
-    vec4 mv = modelViewMatrix * vec4(position, 0.0);
-    gl_Position = projectionMatrix * vec4(mv.xyz, 1.0);
-    gl_Position.z = gl_Position.w * 0.99999;
-  }`;
-
-/** The galaxy, painted from noise (costly: it is drawn once into a cube map, see Backdrop). */
-function milkyWay(gain: number) {
+/** The galaxy, painted from noise (costly: it is baked once into a CubeRenderTarget, see Backdrop.bake). */
+function milkyWay(gain: number): THREE.MeshBasicNodeMaterial {
   const oct = 5;
-  return new THREE.ShaderMaterial({
+  const uGain = uniform(gain);
+  const vDir = varyingProperty('vec3', 'vMwDir');
+
+  const mat = new THREE.MeshBasicNodeMaterial({
     depthWrite: false,
-    uniforms: { uGain: { value: gain } },
-    vertexShader: skyVS,
-    fragmentShader: /* glsl */ `
-      uniform float uGain; varying vec3 vDir;
-      ${NOISE}
-      void main(){
-        // the galaxy's own frame: its plane is y = 0, its core lies along +x
-        vec3 d = normalize(vDir);
-        float core = exp(-pow(acos(clamp(d.x, -1.0, 1.0)) / 0.8, 2.0));
-        float w1 = fbm(d * 2.3 + 3.1, 3) - 0.5;
-        float y = d.y + w1 * 0.17;
-        float width = mix(0.06, 0.135, core);
-        float band = exp(-y * y / (width * width));
-        float wide = exp(-y * y / (width * width * 7.0));
-        // star clouds along the band, dark dust lanes threading its middle
-        float clouds = fbm(d * vec3(7.0, 11.0, 7.0) + w1 * 1.5 + 9.0, ${oct});
-        float lanes = fbm(d * vec3(9.0, 26.0, 9.0) + w1 * 3.0 + 4.0, ${oct});
-        float dust = smoothstep(0.47, 0.7, lanes) * exp(-y * y / (width * width * 0.4));
-        float I = band * (0.2 + 1.8 * clouds * clouds) * (0.42 + 1.5 * core) + wide * 0.07 * (0.5 + core);
-        I *= 1.0 - dust * 0.86;
-        vec3 col = mix(vec3(0.44, 0.55, 0.88), vec3(1.0, 0.79, 0.55), clamp(core * 1.15 + (clouds - 0.5) * 0.35, 0.0, 1.0));
-        col = mix(col, vec3(0.78, 0.36, 0.2), dust * 0.55);
-        // nebulae: rose emission knots in the band, a cold teal haze off it
-        float k1 = pow(fbm(d * 6.0 + 21.0, 3), 5.0) * band * 9.0;
-        float k2 = pow(fbm(d * 1.9 + 37.0, 3), 3.0) * (1.0 - band);
-        vec3 c = (col * I + vec3(0.9, 0.2, 0.36) * k1 * 0.4 + vec3(0.08, 0.3, 0.42) * k2 * 0.42) * uGain;
-        // (never quite black: a deep blue floor reads as space, pure black as a missing picture)
-        gl_FragColor = vec4(c + vec3(0.0035, 0.0045, 0.011), 1.0);
-        ${OUTPUT}
-      }`,
+    depthTest: false,
+    side: THREE.DoubleSide,
+    fog: false,
+    toneMapped: false,
   });
+
+  mat.vertexNode = Fn(() => {
+    vDir.assign(positionGeometry);
+    // a direction, not a place: the camera's position never moves the sky
+    const mv = modelViewMatrix.mul(vec4(positionGeometry, 0.0)).xyz;
+    const clip = cameraProjectionMatrix.mul(vec4(mv, 1.0));
+    return vec4(clip.xy, clip.w.mul(0.99999), clip.w);
+  })();
+
+  mat.colorNode = Fn(() => {
+    // the galaxy's own frame: its plane is y = 0, its core lies along +x
+    const d = normalize(vDir).toVar();
+    const ang = acos(clamp(d.x, -1.0, 1.0)).div(0.8);
+    const core = exp(ang.mul(ang).negate()).toVar();
+    const w1 = fbm(d.mul(2.3).add(3.1), 3).sub(0.5).toVar();
+    const y = d.y.add(w1.mul(0.17)).toVar();
+    const width = mix(float(0.06), float(0.135), core).toVar();
+    const y2 = y.mul(y);
+    const w2 = width.mul(width);
+    const band = exp(y2.negate().div(w2)).toVar();
+    const wide = exp(y2.negate().div(w2.mul(7.0)));
+    // star clouds along the band, dark dust lanes threading its middle
+    const clouds = fbm(d.mul(vec3(7.0, 11.0, 7.0)).add(w1.mul(1.5)).add(9.0), oct).toVar();
+    const lanes = fbm(d.mul(vec3(9.0, 26.0, 9.0)).add(w1.mul(3.0)).add(4.0), oct);
+    const dust = smoothstep(0.47, 0.7, lanes).mul(exp(y2.negate().div(w2.mul(0.4)))).toVar();
+    const I = band
+      .mul(clouds.mul(clouds).mul(1.8).add(0.2))
+      .mul(core.mul(1.5).add(0.42))
+      .add(wide.mul(0.07).mul(core.add(0.5)))
+      .mul(float(1.0).sub(dust.mul(0.86)));
+    const col0 = mix(
+      vec3(0.44, 0.55, 0.88),
+      vec3(1.0, 0.79, 0.55),
+      clamp(core.mul(1.15).add(clouds.sub(0.5).mul(0.35)), 0.0, 1.0),
+    );
+    const col = mix(col0, vec3(0.78, 0.36, 0.2), dust.mul(0.55));
+    // nebulae: rose emission knots in the band, a cold teal haze off it
+    const k1 = pow(max(fbm(d.mul(6.0).add(21.0), 3), 0.0), 5.0).mul(band).mul(9.0);
+    const k2 = pow(max(fbm(d.mul(1.9).add(37.0), 3), 0.0), 3.0).mul(float(1.0).sub(band));
+    const c = col
+      .mul(I)
+      .add(vec3(0.9, 0.2, 0.36).mul(k1).mul(0.4))
+      .add(vec3(0.08, 0.3, 0.42).mul(k2).mul(0.42))
+      .mul(uGain);
+    // (never quite black: a deep blue floor reads as space, pure black as a missing picture)
+    return c.add(vec3(0.0035, 0.0045, 0.011));
+  })();
+
+  return mat;
 }
 
-function stars(count: number, gain: number) {
+function stars(count: number, gain: number): { mesh: THREE.Mesh; uPx: UniformNode<'float'> } {
   const r = rng(4242);
   const pos = new Float32Array(count * 3), col = new Float32Array(count * 3), mag = new Float32Array(count);
   for (let i = 0; i < count; i++) {
@@ -87,37 +130,58 @@ function stars(count: number, gain: number) {
     const sat = 0.35 + 0.65 * m;
     col.set([1 + (t[0] - 1) * sat, 1 + (t[1] - 1) * sat, 1 + (t[2] - 1) * sat], i * 3);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  g.setAttribute('aMag', new THREE.BufferAttribute(mag, 1));
-  const m = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uPx: { value: 1 }, uGain: { value: gain } },
-    vertexShader: /* glsl */ `
-      attribute vec3 color; attribute float aMag; uniform float uPx, uGain; varying vec3 vCol; varying float vSoft;
-      void main(){
-        vec4 mv = modelViewMatrix * vec4(position, 0.0);
-        gl_Position = projectionMatrix * vec4(mv.xyz, 1.0);
-        gl_Position.z = gl_Position.w * 0.99999;
-        // bright stars are bigger discs with a soft skirt; faint ones a couple of pixels
-        float s = 1.7 + aMag * aMag * 5.0;
-        gl_PointSize = s * uPx;
-        vSoft = s;
-        vCol = color * (0.2 + 2.8 * pow(aMag, 1.7)) * uGain;
-      }`,
-    fragmentShader: /* glsl */ `
-      varying vec3 vCol; varying float vSoft;
-      void main(){
-        float d = length(gl_PointCoord - 0.5) * 2.0;
-        float a = exp(-d * d * (2.2 + 14.0 / vSoft)) * (1.0 - smoothstep(0.7, 1.0, d));
-        gl_FragColor = vec4(vCol * a, 1.0);
-        ${OUTPUT}
-      }`,
+
+  const geo = createInstancedQuadGeometry(count);
+  const dirAttr = new THREE.InstancedBufferAttribute(pos, 3);
+  const colAttr = new THREE.InstancedBufferAttribute(col, 3);
+  const magAttr = new THREE.InstancedBufferAttribute(mag, 1);
+  geo.setAttribute('aDir', dirAttr);
+  geo.setAttribute('aCol', colAttr);
+  geo.setAttribute('aMag', magAttr);
+
+  const uPx = uniform(1);
+  const uGain = uniform(gain);
+  const vUv = varyingProperty('vec2', 'vStarUv');
+  const vCol = varyingProperty('vec3', 'vStarCol');
+  const vSoft = varyingProperty('float', 'vStarSoft');
+
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: false,
   });
-  const p = new THREE.Points(g, m);
-  p.frustumCulled = false;
-  return p;
+
+  mat.vertexNode = Fn(() => {
+    const dirNode = instancedBufferAttribute(dirAttr) as unknown as Node<'vec3'>;
+    const colNode = instancedBufferAttribute(colAttr) as unknown as Node<'vec3'>;
+    const magNode = instancedBufferAttribute(magAttr) as unknown as Node<'float'>;
+    // a direction, not a place: camera translation never moves the stars
+    const mv = modelViewMatrix.mul(vec4(dirNode, 0.0)).xyz;
+    const clip = cameraProjectionMatrix.mul(vec4(mv, 1.0)).toVar();
+    // bright stars are bigger discs with a soft skirt; faint ones a couple of pixels
+    const s = magNode.mul(magNode).mul(5.0).add(1.7).toVar();
+    const sizePx = s.mul(uPx);
+    const ndcOff = positionGeometry.xy.mul(sizePx).mul(2.0).div(max(screenSize, vec2(1.0)));
+    vUv.assign(uv());
+    vSoft.assign(s);
+    vCol.assign(colNode.mul(pow(max(magNode, 0.0), 1.7).mul(2.8).add(0.2)).mul(uGain));
+    return clip.w.greaterThan(0.01).select(
+      vec4(clip.xy.add(ndcOff.mul(clip.w)), clip.w.mul(0.99999), clip.w),
+      vec4(2.0, 2.0, 2.0, 1.0),
+    );
+  })();
+
+  mat.colorNode = Fn(() => {
+    const d = length(vUv.sub(0.5)).mul(2.0).toVar();
+    const a = exp(d.mul(d).negate().mul(float(14.0).div(vSoft).add(2.2)))
+      .mul(float(1.0).sub(smoothstep(0.7, 1.0, d)));
+    return vCol.mul(a);
+  })();
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  return { mesh, uPx };
 }
 
 /**
@@ -135,46 +199,69 @@ export function galaxyFor(forward: THREE.Vector3, slope = 0.45, lift = 0.1, core
 
 export class Backdrop {
   readonly object = new THREE.Group();
-  private starMat: THREE.ShaderMaterial;
+  private readonly ball = new THREE.IcosahedronGeometry(1, 3);
+  private readonly gain: number;
+  private readonly uPx: UniformNode<'float'>;
+  private painted = false;
   /** The galaxy as painted, once: every frame after the first only looks it up. */
-  private sky = new THREE.WebGLCubeRenderTarget(quality.level === 'low' ? 256 : 512, { type: THREE.HalfFloatType, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  private sky = new THREE.CubeRenderTarget(quality.level === 'low' ? 256 : 512, {
+    type: THREE.HalfFloatType,
+    generateMipmaps: false,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+  });
 
   /** `lie`: how the galaxy lies across this view's sky (see `galaxyFor`). `gain`: 1 = the default brightness. */
   constructor(lie: THREE.Quaternion, gain = 1) {
-    const ball = new THREE.IcosahedronGeometry(1, 3);
-    const dome = new THREE.Mesh(ball, new THREE.ShaderMaterial({
-      depthWrite: false, side: THREE.BackSide,
-      uniforms: { tSky: { value: this.sky.texture } },
-      vertexShader: skyVS,
-      fragmentShader: /* glsl */ `uniform samplerCube tSky; varying vec3 vDir;
-        void main(){ gl_FragColor = vec4(textureCube(tSky, vDir).rgb, 1.0);
-          ${OUTPUT} }`,
-    }));
+    this.gain = gain;
+    const vDir = varyingProperty('vec3', 'vSkyDir');
+    const domeMat = new THREE.MeshBasicNodeMaterial({
+      depthWrite: false,
+      side: THREE.BackSide,
+      fog: false,
+    });
+    domeMat.vertexNode = Fn(() => {
+      vDir.assign(positionGeometry);
+      const mv = modelViewMatrix.mul(vec4(positionGeometry, 0.0)).xyz;
+      const clip = cameraProjectionMatrix.mul(vec4(mv, 1.0));
+      return vec4(clip.xy, clip.w.mul(0.99999), clip.w);
+    })();
+    domeMat.colorNode = cubeTexture(this.sky.texture, vDir).rgb;
+
+    const dome = new THREE.Mesh(this.ball, domeMat);
     dome.frustumCulled = false;
     dome.renderOrder = -1000;
-    // painted the first time the sky is drawn (that's when there is a renderer to paint with): the noise costs a
-    // couple of milliseconds a frame on a fast GPU and far more on a slow one, so it must not run every frame
-    let painted = false;
-    dome.onBeforeRender = (renderer) => {
-      if (painted) return;
-      painted = true;
-      const paint = milkyWay(0.062 * gain);
-      paint.side = THREE.BackSide;
-      const scene = new THREE.Scene();
-      scene.add(new THREE.Mesh(ball, paint));
-      new THREE.CubeCamera(0.1, 10, this.sky).update(renderer, scene);
-      paint.dispose();
-    };
+
     const count = quality.level === 'high' ? 7500 : quality.level === 'medium' ? 5000 : 3200;
     const st = stars(count, gain);
-    this.starMat = st.material as THREE.ShaderMaterial;
-    this.object.add(dome, st);
+    this.uPx = st.uPx;
+    this.object.add(dome, st.mesh);
     this.object.quaternion.copy(lie);
+  }
+
+  /**
+   * Paint the procedural Milky Way once into the CubeRenderTarget. Must be called outside an active
+   * render pass (e.g. from the scene's `update()` before `post.render()`). Safe to call every frame.
+   */
+  bake(renderer: THREE.WebGPURenderer) {
+    if (this.painted) return;
+    this.painted = true;
+    const paint = milkyWay(0.062 * this.gain);
+    const scene = new THREE.Scene();
+    scene.add(new THREE.Mesh(this.ball, paint));
+    const shadowsEnabled = renderer.shadowMap.enabled;
+    renderer.shadowMap.enabled = false;
+    try {
+      new THREE.CubeCamera(0.1, 10, this.sky).update(renderer, scene);
+    } finally {
+      renderer.shadowMap.enabled = shadowsEnabled;
+      paint.dispose();
+    }
   }
 
   /** Star discs are sized in screen pixels. */
   resize(pixelRatio: number) {
-    this.starMat.uniforms.uPx.value = pixelRatio;
+    this.uPx.value = pixelRatio;
   }
 
   /** Free the painted sky (the scene's own dispose frees the rest). */

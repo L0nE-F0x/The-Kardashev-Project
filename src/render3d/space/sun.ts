@@ -4,63 +4,47 @@
  * through (glare, a starburst, a streak, ghosts across the frame). Everything is far brighter than
  * the planets on purpose: the post pipeline's bloom does the rest.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  abs,
+  atan,
+  attribute,
+  cameraProjectionMatrix,
+  clamp,
+  cos,
+  dot,
+  exp,
+  float,
+  Fn,
+  If,
+  int,
+  length,
+  max,
+  mix,
+  modelNormalMatrix,
+  modelViewMatrix,
+  modelWorldMatrix,
+  normalGeometry,
+  normalize,
+  positionGeometry,
+  pow,
+  sin,
+  smoothstep,
+  step,
+  uniform,
+  uv,
+  varying,
+  varyingProperty,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { rng } from '../kit';
-import { NOISE, OUTPUT } from './glsl';
+import { cells, fbm, vnoise } from './glsl';
 
 /** How far the corona's card reaches, in solar radii. */
 const CORONA = 9;
-
-const surfaceFS = /* glsl */ `
-  uniform float uTime, uStorm, uGain; varying vec3 vP; varying vec3 vN; varying vec3 vV;
-  ${NOISE}
-  void main(){
-    vec3 p = normalize(vP);
-    float mu = clamp(dot(normalize(vN), normalize(vV)), 0.0, 1.0);
-    // granulation: bright cells with dark lanes between them, at two scales, each boiling at its own pace
-    vec2 c1 = cells(p * 9.0, uTime * 0.3), c2 = cells(p * 23.0 + 5.0, uTime * 0.7);
-    float gran = smoothstep(0.0, 0.42, c1.y - c1.x) * 0.6 + smoothstep(0.0, 0.45, c2.y - c2.x) * 0.4;
-    float mottle = fbm(p * 2.6 + vec3(0.0, uTime * 0.012, 0.0), 4);
-    // sunspots in the two active belts (a dark heart, a paler skirt), bright faculae round them; more in a storm
-    float belt = smoothstep(0.06, 0.2, abs(p.y)) * (1.0 - smoothstep(0.42, 0.64, abs(p.y)));
-    float sn = vnoise(p * 4.2 + vec3(11.0 + uTime * 0.004, 3.0, 7.0)) + (fbm(p * 14.0, 3) - 0.5) * 0.08;
-    float spot = smoothstep(0.79 - uStorm * 0.07, 0.83, sn) * belt, heart = smoothstep(0.83, 0.87, sn) * belt;
-    float fac = smoothstep(0.62, 0.78, sn) * belt * (1.0 - spot) * gran;
-    float heat = (0.5 + 0.5 * gran) * (0.74 + 0.5 * mottle) + fac * 0.22;
-    heat *= 1.0 - spot * 0.45 - heart * 0.4;
-    // limb darkening: the edge is dimmer and redder (we see cooler, higher gas there)
-    float ld = 0.3 + 0.7 * pow(mu, 0.6), t = heat * ld;
-    vec3 c = mix(vec3(1.0, 0.33, 0.05), vec3(1.0, 0.7, 0.26), smoothstep(0.22, 0.62, t));
-    c = mix(c, vec3(1.0, 0.95, 0.8), smoothstep(0.66, 1.1, t)) * t * uGain;
-    gl_FragColor = vec4(c, 1.0);
-    ${OUTPUT}
-  }`;
-
-const coronaFS = /* glsl */ `
-  uniform float uTime, uStorm, uMorph, uGain; uniform vec3 uTint; varying vec2 vUv;
-  ${NOISE}
-  void main(){
-    float r = length(vUv) * ${CORONA.toFixed(1)};
-    if (r < 0.9) discard;
-    float a = atan(vUv.y, vUv.x);
-    vec2 ring = vec2(cos(a), sin(a));
-    // a few broad streamers that change as the view goes round, finer ones between, and thin rays
-    float s1 = vnoise(vec3(ring * 1.5, uMorph + uTime * 0.012));
-    float s2 = vnoise(vec3(ring * 4.5, uMorph * 1.7 - uTime * 0.02 + r * 0.12));
-    float rays = vnoise(vec3(ring * 16.0, uTime * 0.05 + r * 0.22 + uMorph * 3.0));
-    float streamer = s1 * s1 * 1.7 + s2 * s2 * s2 * 1.1;
-    float h = max(r - 1.0, 0.0);
-    // spicules: a restless fringe hugging the limb
-    float fringe = exp(-h * 16.0) * (0.6 + 0.8 * vnoise(vec3(ring * 42.0, uTime * 0.6)));
-    float inner = exp(-h * 4.6) * 1.25;
-    float outer = pow(r, -2.5) * (0.3 + streamer * smoothstep(0.0, 1.3, h) * 1.25 + rays * rays * 0.4);
-    float I = (fringe * 1.6 + inner + outer) * (1.0 + uStorm * 0.9);
-    I *= 1.0 - smoothstep(${(CORONA * 0.45).toFixed(1)}, ${CORONA.toFixed(1)}, r);
-    vec3 c = mix(vec3(1.0, 0.84, 0.58), vec3(1.0, 0.55, 0.24), smoothstep(0.0, 3.2, h)) * uTint;
-    c = mix(c, vec3(1.0, 0.36, 0.2) * uTint, fringe * 0.5);
-    gl_FragColor = vec4(c * I * uGain, 1.0);
-    ${OUTPUT}
-  }`;
 
 /** A loop of glowing gas standing on the photosphere (unit sun radius): `span` radians foot to foot, `height` at its top. */
 function prominenceGeometry(span: number, height: number, lean: number) {
@@ -76,49 +60,124 @@ function prominenceGeometry(span: number, height: number, lean: number) {
 export class Sun {
   readonly object = new THREE.Group();
   private ball: THREE.Mesh;
-  private surface: THREE.ShaderMaterial;
-  private corona: THREE.ShaderMaterial;
+  private readonly uTime: UniformNode<'float'> = uniform(0);
+  private readonly uStorm: UniformNode<'float'> = uniform(0);
+  private readonly uSurfGain: UniformNode<'float'> = uniform(3.0);
+  private readonly uCoronaGain: UniformNode<'float'> = uniform(0.6);
+  private readonly uMorph: UniformNode<'float'> = uniform(0);
+  private readonly uTint: UniformNode<'color'> = uniform(new THREE.Color(1, 1, 1));
+  private readonly uLoopGain: UniformNode<'float'> = uniform(1);
   private loops: { mesh: THREE.Mesh; phase: number; rate: number }[] = [];
-  private loopMat: THREE.ShaderMaterial;
 
   constructor(readonly radius: number) {
-    this.surface = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uStorm: { value: 0 }, uGain: { value: 3.0 } },
-      vertexShader: /* glsl */ `varying vec3 vP; varying vec3 vN; varying vec3 vV;
-        void main(){ vP = position; vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalMatrix * normal; vV = -mv.xyz; gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: surfaceFS,
+    // ── Photosphere surface ──────────────────────────────────────────────────────
+    const vSurfP = varying(positionGeometry, 'vSunP');
+    const vSurfN = varying(modelNormalMatrix.mul(normalGeometry), 'vSunN');
+    const vSurfV = varying(modelViewMatrix.mul(vec4(positionGeometry, 1.0)).xyz.negate(), 'vSunV');
+
+    const surface = new THREE.MeshBasicNodeMaterial({ fog: false });
+    surface.colorNode = Fn(() => {
+      const p = normalize(vSurfP).toVar();
+      const mu = clamp(dot(normalize(vSurfN), normalize(vSurfV)), 0.0, 1.0);
+      // granulation: bright cells with dark lanes between them, at two scales, each boiling at its own pace
+      const c1 = cells(p.mul(9.0), this.uTime.mul(0.3));
+      const c2 = cells(p.mul(23.0).add(5.0), this.uTime.mul(0.7));
+      const gran = smoothstep(0.0, 0.42, c1.y.sub(c1.x)).mul(0.6).add(smoothstep(0.0, 0.45, c2.y.sub(c2.x)).mul(0.4)).toVar();
+      const mottle = fbm(p.mul(2.6).add(vec3(0.0, this.uTime.mul(0.012), 0.0)), 4);
+      // sunspots in the two active belts (a dark heart, a paler skirt), bright faculae round them; more in a storm
+      const belt = smoothstep(0.06, 0.2, abs(p.y)).mul(float(1.0).sub(smoothstep(0.42, 0.64, abs(p.y)))).toVar();
+      const sn = vnoise(p.mul(4.2).add(vec3(this.uTime.mul(0.004).add(11.0), 3.0, 7.0)))
+        .add(fbm(p.mul(14.0), 3).sub(0.5).mul(0.08))
+        .toVar();
+      const spot = smoothstep(float(0.79).sub(this.uStorm.mul(0.07)), 0.83, sn).mul(belt).toVar();
+      const heart = smoothstep(0.83, 0.87, sn).mul(belt);
+      const fac = smoothstep(0.62, 0.78, sn).mul(belt).mul(float(1.0).sub(spot)).mul(gran);
+      const heat = gran
+        .mul(0.5)
+        .add(0.5)
+        .mul(mottle.mul(0.5).add(0.74))
+        .add(fac.mul(0.22))
+        .mul(float(1.0).sub(spot.mul(0.45)).sub(heart.mul(0.4)));
+      // limb darkening: the edge is dimmer and redder (we see cooler, higher gas there)
+      const ld = pow(max(mu, 0.0), 0.6).mul(0.7).add(0.3);
+      const t = heat.mul(ld).toVar();
+      const c0 = mix(vec3(1.0, 0.33, 0.05), vec3(1.0, 0.7, 0.26), smoothstep(0.22, 0.62, t));
+      return mix(c0, vec3(1.0, 0.95, 0.8), smoothstep(0.66, 1.1, t)).mul(t).mul(this.uSurfGain);
+    })();
+    this.ball = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 40), surface);
+
+    // ── Corona billboard card ────────────────────────────────────────────────────
+    const vCoronaUv = varyingProperty('vec2', 'vCoronaUv');
+    const corona = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
     });
-    this.ball = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 40), this.surface);
-    this.corona = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      uniforms: { uTime: { value: 0 }, uStorm: { value: 0 }, uMorph: { value: 0 }, uGain: { value: 0.6 }, uTint: { value: new THREE.Color(1, 1, 1) } },
-      // a card that always faces the camera, centred on the Sun (the near half of the ball hides its middle)
-      vertexShader: /* glsl */ `varying vec2 vUv;
-        void main(){ vUv = position.xy; vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0); mv.xy += position.xy * ${CORONA.toFixed(1)} * length(modelMatrix[0].xyz);
-          gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: coronaFS,
-    });
-    const card = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.corona);
+    // a card that always faces the camera, centred on the Sun (the near half of the ball hides its middle)
+    corona.vertexNode = Fn(() => {
+      vCoronaUv.assign(positionGeometry.xy);
+      const mv0 = modelViewMatrix.mul(vec4(0.0, 0.0, 0.0, 1.0));
+      const scale0 = length((modelWorldMatrix as unknown as { element(col: number): Node<'vec4'> }).element(0).xyz);
+      const mv = vec4(mv0.xy.add(positionGeometry.xy.mul(CORONA).mul(scale0)), mv0.z, mv0.w);
+      return cameraProjectionMatrix.mul(mv);
+    })();
+    corona.maskNode = length(vCoronaUv).mul(CORONA).greaterThanEqual(0.9);
+    corona.colorNode = Fn(() => {
+      const uvLen = length(vCoronaUv).toVar();
+      const r = max(uvLen.mul(CORONA), 0.9).toVar();
+      const a = atan(vCoronaUv.y, uvLen.greaterThan(1e-6).select(vCoronaUv.x, float(1.0)));
+      const ring = vec2(cos(a), sin(a)).toVar();
+      // a few broad streamers that change as the view goes round, finer ones between, and thin rays
+      const s1 = vnoise(vec3(ring.mul(1.5), this.uMorph.add(this.uTime.mul(0.012)))).toVar();
+      const s2 = vnoise(vec3(ring.mul(4.5), this.uMorph.mul(1.7).sub(this.uTime.mul(0.02)).add(r.mul(0.12)))).toVar();
+      const rays = vnoise(vec3(ring.mul(16.0), this.uTime.mul(0.05).add(r.mul(0.22)).add(this.uMorph.mul(3.0)))).toVar();
+      const streamer = s1.mul(s1).mul(1.7).add(s2.mul(s2).mul(s2).mul(1.1));
+      const h = max(r.sub(1.0), 0.0).toVar();
+      // spicules: a restless fringe hugging the limb
+      const fringe = exp(h.mul(-16.0)).mul(vnoise(vec3(ring.mul(42.0), this.uTime.mul(0.6))).mul(0.8).add(0.6)).toVar();
+      const inner = exp(h.mul(-4.6)).mul(1.25);
+      const outer = pow(r, -2.5).mul(float(0.3).add(streamer.mul(smoothstep(0.0, 1.3, h)).mul(1.25)).add(rays.mul(rays).mul(0.4)));
+      const I = fringe
+        .mul(1.6)
+        .add(inner)
+        .add(outer)
+        .mul(this.uStorm.mul(0.9).add(1.0))
+        .mul(float(1.0).sub(smoothstep(CORONA * 0.45, CORONA, r)));
+      const c0 = mix(vec3(1.0, 0.84, 0.58), vec3(1.0, 0.55, 0.24), smoothstep(0.0, 3.2, h)).mul(this.uTint);
+      const c = mix(c0, vec3(1.0, 0.36, 0.2).mul(this.uTint), fringe.mul(0.5));
+      return c.mul(I).mul(this.uCoronaGain);
+    })();
+    const card = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), corona);
     card.frustumCulled = false;
     card.renderOrder = 2;
-    this.loopMat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-      uniforms: { uTime: { value: 0 }, uGain: { value: 1 } },
-      vertexShader: /* glsl */ `varying vec2 vUv; varying vec3 vN; varying vec3 vV;
-        void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalMatrix * normal; vV = -mv.xyz; gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: /* glsl */ `uniform float uTime, uGain; varying vec2 vUv; varying vec3 vN; varying vec3 vV;
-        void main(){
-          // a tube of thin gas: brightest through its middle, feet anchored and bright, knots drifting along it
-          float core = pow(abs(dot(normalize(vN), normalize(vV))), 1.4);
-          float feet = 0.45 + 0.55 * pow(abs(vUv.x - 0.5) * 2.0, 2.0);
-          float knots = 0.65 + 0.35 * sin(vUv.x * 34.0 - uTime * 1.4) * sin(vUv.x * 13.0 + uTime * 0.6);
-          gl_FragColor = vec4(vec3(1.0, 0.3, 0.1) * core * feet * knots * uGain * 2.6, 1.0);
-          ${OUTPUT}
-        }`,
+
+    // ── Prominence loops ─────────────────────────────────────────────────────────
+    const vLoopUv = varying(uv(), 'vLoopUv');
+    const vLoopN = varying(modelNormalMatrix.mul(normalGeometry), 'vLoopN');
+    const vLoopV = varying(modelViewMatrix.mul(vec4(positionGeometry, 1.0)).xyz.negate(), 'vLoopV');
+
+    const loopMat = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      fog: false,
     });
+    loopMat.colorNode = Fn(() => {
+      // a tube of thin gas: brightest through its middle, feet anchored and bright, knots drifting along it
+      const core = pow(max(abs(dot(normalize(vLoopN), normalize(vLoopV))), 0.0), 1.4);
+      const feet = pow(abs(vLoopUv.x.sub(0.5)).mul(2.0), 2.0).mul(0.55).add(0.45);
+      const knots = sin(vLoopUv.x.mul(34.0).sub(this.uTime.mul(1.4)))
+        .mul(sin(vLoopUv.x.mul(13.0).add(this.uTime.mul(0.6))))
+        .mul(0.35)
+        .add(0.65);
+      return vec3(1.0, 0.3, 0.1).mul(core).mul(feet).mul(knots).mul(this.uLoopGain).mul(2.6);
+    })();
+
     const r = rng(31);
     for (let i = 0; i < 7; i++) {
-      const mesh = new THREE.Mesh(prominenceGeometry(0.16 + r() * 0.3, 0.07 + r() * r() * 0.3, (r() - 0.5) * 0.12), this.loopMat);
+      const mesh = new THREE.Mesh(prominenceGeometry(0.16 + r() * 0.3, 0.07 + r() * r() * 0.3, (r() - 0.5) * 0.12), loopMat);
       // stood anywhere in the active belts, turned any way round
       const lat = (r() < 0.5 ? 1 : -1) * (0.15 + r() * 0.5), lon = r() * Math.PI * 2;
       mesh.quaternion.setFromEuler(new THREE.Euler(Math.PI / 2 - lat, lon, 0, 'YXZ')).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), r() * Math.PI));
@@ -137,17 +196,16 @@ export class Sun {
    */
   update(dt: number, time: number, camera: THREE.Camera, storm = 0, tint?: THREE.Color, near = 0) {
     this.ball.rotation.y += dt * 0.025;
-    for (const m of [this.surface, this.corona, this.loopMat]) m.uniforms.uTime.value = time;
-    this.surface.uniforms.uStorm.value = storm;
-    this.surface.uniforms.uGain.value = 3.4 - 2.1 * near;
-    this.corona.uniforms.uGain.value = 0.6 - 0.25 * near;
-    this.corona.uniforms.uStorm.value = storm;
+    this.uTime.value = time;
+    this.uStorm.value = storm;
+    this.uSurfGain.value = 3.4 - 2.1 * near;
+    this.uCoronaGain.value = 0.6 - 0.25 * near;
     // the streamers are fixed in space: going round the Sun changes which ones stand out on the limb
     const c = camera.position;
-    this.corona.uniforms.uMorph.value = Math.atan2(c.z, c.x) * 1.3 + Math.atan2(c.y, Math.hypot(c.x, c.z)) * 0.9;
-    if (tint) this.corona.uniforms.uTint.value.copy(tint);
+    this.uMorph.value = Math.atan2(c.z, c.x) * 1.3 + Math.atan2(c.y, Math.hypot(c.x, c.z)) * 0.9;
+    if (tint) this.uTint.value.copy(tint);
     for (const l of this.loops) l.mesh.scale.setScalar(1 + Math.sin(time * l.rate + l.phase) * 0.12 + storm * 0.45);
-    this.loopMat.uniforms.uGain.value = 1 + storm * 0.8;
+    this.uLoopGain.value = 1 + storm * 0.8;
   }
 }
 
@@ -190,7 +248,11 @@ const FLARES: Flare[] = [
 /** The lens the Sun is seen through: one mesh of screen-space cards, lit by where the Sun stands in the frame. */
 export class SunFlare {
   readonly object: THREE.Mesh;
-  private mat: THREE.ShaderMaterial;
+  private readonly uSun: UniformNode<'vec2'> = uniform(new THREE.Vector2());
+  private readonly uAspect: UniformNode<'float'> = uniform(1);
+  private readonly uGain: UniformNode<'float'> = uniform(0);
+  private readonly uTint: UniformNode<'color'> = uniform(new THREE.Color(1, 1, 1));
+  private readonly uSpin: UniformNode<'float'> = uniform(0);
   private ndc = new THREE.Vector3();
 
   constructor() {
@@ -209,37 +271,73 @@ export class SunFlare {
     g.setAttribute('aPar', new THREE.BufferAttribute(par, 4));
     g.setAttribute('color', new THREE.BufferAttribute(col, 3));
     g.setIndex(idx);
-    this.mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
-      uniforms: { uSun: { value: new THREE.Vector2() }, uAspect: { value: 1 }, uGain: { value: 0 }, uTint: { value: new THREE.Color(1, 1, 1) }, uSpin: { value: 0 } },
-      vertexShader: /* glsl */ `
-        attribute vec4 aPar; attribute vec3 color; uniform vec2 uSun; uniform float uAspect, uGain; uniform vec3 uTint;
-        varying vec2 vUv; varying vec3 vCol; varying float vShape;
-        void main(){
-          vUv = position.xy; vShape = aPar.z;
-          // ghosts sit along the line from the Sun through the middle of the frame, and only show when it's off-centre
-          float ghost = step(0.01, aPar.x);
-          vCol = color * mix(vec3(1.0), uTint, 1.0 - ghost * 0.5) * aPar.w * uGain * mix(1.0, smoothstep(0.06, 0.5, length(uSun)), ghost);
-          vec2 c = uSun * (1.0 - aPar.x);
-          gl_Position = vec4(c + position.xy * aPar.y * vec2(1.0 / uAspect, 1.0), 0.0, 1.0);
-        }`,
-      fragmentShader: /* glsl */ `
-        uniform float uSpin; varying vec2 vUv; varying vec3 vCol; varying float vShape;
-        void main(){
-          float d = length(vUv), I;
-          int s = int(vShape + 0.5);
-          if (s == 0) I = exp(-d * d * 9.0) + 0.22 / (1.0 + d * d * 60.0) * (1.0 - smoothstep(0.6, 1.0, d));
-          else if (s == 1) I = exp(-abs(vUv.y) * 90.0) * exp(-abs(vUv.x) * 3.4) + exp(-abs(vUv.y) * 22.0) * exp(-abs(vUv.x) * 9.0) * 0.3;
-          else if (s == 2) { float a = atan(vUv.y, d > 1e-6 ? vUv.x : 1.0) + uSpin;
-            I = (pow(abs(cos(a * 3.0)), 90.0) + pow(abs(cos(a * 7.0 + 0.6)), 40.0) * 0.22 + pow(abs(sin(a * 11.0)), 24.0) * 0.1) * exp(-d * 4.2); }
-          else if (s == 3) I = (1.0 - smoothstep(0.9, 1.0, d)) * (0.35 + 0.65 * smoothstep(0.4, 1.0, d));
-          else if (s == 4) I = exp(-(d - 0.8) * (d - 0.8) / 0.0049);
-          else I = (1.0 - smoothstep(0.0, 1.0, d)) * (1.0 - smoothstep(0.0, 1.0, d));
-          gl_FragColor = vec4(vCol * I, 1.0);
-          ${OUTPUT}
-        }`,
+
+    const vUv = varyingProperty('vec2', 'vFlareUv');
+    const vCol = varyingProperty('vec3', 'vFlareCol');
+    const vShape = varyingProperty('float', 'vFlareShape');
+
+    const mat = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      depthTest: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
     });
-    this.object = new THREE.Mesh(g, this.mat);
+
+    mat.vertexNode = Fn(() => {
+      const aPar = attribute('aPar', 'vec4') as unknown as Node<'vec4'>;
+      const aCol = attribute('color', 'vec3') as unknown as Node<'vec3'>;
+      vUv.assign(positionGeometry.xy);
+      vShape.assign(aPar.z);
+      // ghosts sit along the line from the Sun through the middle of the frame, and only show when it's off-centre
+      const ghost = step(0.01, aPar.x);
+      vCol.assign(
+        aCol
+          .mul(mix(vec3(1.0), this.uTint, float(1.0).sub(ghost.mul(0.5))))
+          .mul(aPar.w)
+          .mul(this.uGain)
+          .mul(mix(float(1.0), smoothstep(0.06, 0.5, length(this.uSun)), ghost)),
+      );
+      const c = this.uSun.mul(float(1.0).sub(aPar.x));
+      const xy = c.add(positionGeometry.xy.mul(aPar.y).mul(vec2(float(1.0).div(max(this.uAspect, 1e-4)), float(1.0))));
+      return vec4(xy, float(0.0), float(1.0));
+    })();
+
+    mat.colorNode = Fn(() => {
+      const d = length(vUv).toVar();
+      const I = float(0.0).toVar();
+      const s = int(vShape.add(0.5)).toVar();
+      If(s.equal(0), () => {
+        const d2 = d.mul(d);
+        I.assign(exp(d2.mul(-9.0)).add(float(0.22).div(d2.mul(60.0).add(1.0)).mul(float(1.0).sub(smoothstep(0.6, 1.0, d)))));
+      })
+        .ElseIf(s.equal(1), () => {
+          const ax = abs(vUv.x);
+          const ay = abs(vUv.y);
+          I.assign(exp(ay.mul(-90.0)).mul(exp(ax.mul(-3.4))).add(exp(ay.mul(-22.0)).mul(exp(ax.mul(-9.0))).mul(0.3)));
+        })
+        .ElseIf(s.equal(2), () => {
+          const a = atan(vUv.y, d.greaterThan(1e-6).select(vUv.x, float(1.0))).add(this.uSpin).toVar();
+          const rays = pow(max(abs(cos(a.mul(3.0))), 0.0), 90.0)
+            .add(pow(max(abs(cos(a.mul(7.0).add(0.6))), 0.0), 40.0).mul(0.22))
+            .add(pow(max(abs(sin(a.mul(11.0))), 0.0), 24.0).mul(0.1));
+          I.assign(rays.mul(exp(d.mul(-4.2))));
+        })
+        .ElseIf(s.equal(3), () => {
+          I.assign(float(1.0).sub(smoothstep(0.9, 1.0, d)).mul(smoothstep(0.4, 1.0, d).mul(0.65).add(0.35)));
+        })
+        .ElseIf(s.equal(4), () => {
+          const dm = d.sub(0.8);
+          I.assign(exp(dm.mul(dm).negate().div(0.0049)));
+        })
+        .Else(() => {
+          const fade = float(1.0).sub(smoothstep(0.0, 1.0, d));
+          I.assign(fade.mul(fade));
+        });
+      return vCol.mul(I);
+    })();
+
+    this.object = new THREE.Mesh(g, mat);
     this.object.frustumCulled = false;
     this.object.renderOrder = 1000;
   }
@@ -250,13 +348,12 @@ export class SunFlare {
     // behind the camera, or far off the frame: no flare (it lingers a little past the edge, as a real lens does)
     const off = Math.max(Math.abs(p.x), Math.abs(p.y));
     const k = p.z > 1 || p.z < -1 ? 0 : 1 - Math.max(0, Math.min(1, (off - 1) / 0.45));
-    const u = this.mat.uniforms;
-    u.uGain.value = vis * gain * k * k;
-    u.uSun.value.set(p.x, p.y);
-    u.uAspect.value = camera.aspect;
+    this.uGain.value = vis * gain * k * k;
+    this.uSun.value.set(p.x, p.y);
+    this.uAspect.value = camera.aspect;
     // the starburst turns a little as the Sun crosses the frame
-    u.uSpin.value = p.x * 0.35 + p.y * 0.2;
-    if (tint) u.uTint.value.copy(tint);
-    this.object.visible = u.uGain.value > 0.002;
+    this.uSpin.value = p.x * 0.35 + p.y * 0.2;
+    if (tint) this.uTint.value.copy(tint);
+    this.object.visible = this.uGain.value > 0.002;
   }
 }

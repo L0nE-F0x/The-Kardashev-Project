@@ -7,7 +7,31 @@
  * Click the Earth for the orbit view, a place to go there, a planet to fly the camera to it.
  * With `cinematic` it plays the ending (cinematic.ts); the UI waits on `cinematicDone`.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  abs,
+  cos,
+  dot,
+  float,
+  Fn,
+  instancedBufferAttribute,
+  length,
+  max,
+  modelNormalMatrix,
+  modelViewMatrix,
+  normalGeometry,
+  normalize,
+  positionGeometry,
+  pow,
+  sin,
+  smoothstep,
+  uniform,
+  uv,
+  varying,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import type { Game } from '../../game/game';
 import type { PixelPointer } from '../../render/stage';
 import type { Scene3D } from '../stage3d';
@@ -21,11 +45,12 @@ import { PALETTE } from '../../render/palette';
 import { quality } from '../quality';
 import { Backdrop, galaxyFor } from '../space/backdrop';
 import { Sun, SunFlare, sunVisibility } from '../space/sun';
-import { airMaterial, asteroidGeometry, bodyMaterial, type BodyKind } from '../space/bodies';
+import { airMaterial, asteroidGeometry, bodyMaterial, type AirMaterial, type BodyKind, type BodyMaterial } from '../space/bodies';
 import { Beams, orbitLine, sizeRibbons } from '../space/ribbons';
 import { SpaceEarth } from '../space/earth';
 import { spaceLabelStyle } from '../space/labelStyle';
-import { NOISE, OUTPUT } from '../space/glsl';
+import { fbm } from '../space/glsl';
+import { createSpriteField, pointSizeToSpriteScale } from '../tsl/sprites';
 import { Swarm } from './swarm';
 import { cineEndView, cineShot, CINE_DONE, CINE_LENGTH, type CineShot } from './cinematic';
 
@@ -50,23 +75,37 @@ rockMat.userData.shared = true;
 
 interface Target { id: string; name: string; at: THREE.Vector3; r: number; open: string; focus?: boolean }
 
+type EruptionMaterial = THREE.MeshBasicNodeMaterial & {
+  readonly u: { readonly uK: UniformNode<'float'>; readonly uSeed: UniformNode<'float'> };
+};
+
 /** An eruption leaving the Sun in a storm: an expanding shell of thin gas, torn into arcs. */
-function eruptionMaterial() {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-    uniforms: { uK: { value: 0 }, uSeed: { value: 0 } },
-    vertexShader: /* glsl */ `varying vec3 vP; varying vec3 vN; varying vec3 vV;
-      void main(){ vP = position; vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalMatrix * normal; vV = -mv.xyz; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: /* glsl */ `uniform float uK, uSeed; varying vec3 vP; varying vec3 vN; varying vec3 vV;
-      ${NOISE}
-      void main(){
-        // seen edge-on a shell is a bright rim; noise tears it into arcs
-        float rim = pow(max(1.0 - abs(dot(normalize(vN), normalize(vV))), 0.0), 5.0);
-        float torn = smoothstep(0.52, 0.78, fbm(normalize(vP) * 2.2 + uSeed, 4));
-        gl_FragColor = vec4(vec3(1.0, 0.5, 0.22) * rim * torn * uK, 1.0);
-        ${OUTPUT}
-      }`,
+function eruptionMaterial(): EruptionMaterial {
+  const u = { uK: uniform(0), uSeed: uniform(0) };
+  const vP = varying(positionGeometry, 'vErupP');
+  const vN = varying(modelNormalMatrix.mul(normalGeometry), 'vErupN');
+  const vV = varying(modelViewMatrix.mul(vec4(positionGeometry, 1.0)).xyz.negate(), 'vErupV');
+
+  const m = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
   });
+  m.colorNode = Fn(() => {
+    // seen edge-on a shell is a bright rim; noise tears it into arcs
+    const rim = pow(max(float(1.0).sub(abs(dot(normalize(vN), normalize(vV)))), 0.0), 5.0);
+    const torn = smoothstep(0.52, 0.78, fbm(normalize(vP).mul(2.2).add(u.uSeed), 4));
+    return vec3(1.0, 0.5, 0.22).mul(rim).mul(torn).mul(u.uK);
+  })();
+  return Object.assign(m, { u });
+}
+
+interface AsteroidBelt {
+  readonly mesh: THREE.Mesh;
+  readonly uClock: UniformNode<'float'>;
+  readonly uPx: UniformNode<'float'>;
 }
 
 export class SystemScene3D implements Scene3D {
@@ -79,12 +118,12 @@ export class SystemScene3D implements Scene3D {
   private sun = new Sun(SUN_R);
   private flare = new SunFlare();
   private earth: SpaceEarth;
-  private planets = new Map<PlanetId, { def: (typeof PLANETS)[number]; holder: THREE.Group; ball: THREE.Mesh; q: THREE.Quaternion; line: ReturnType<typeof orbitLine>; air?: THREE.ShaderMaterial; angle: number }>();
-  private moon: THREE.Mesh;
+  private planets = new Map<PlanetId, { def: (typeof PLANETS)[number]; holder: THREE.Group; ball: THREE.Mesh; bodyMat?: BodyMaterial; q: THREE.Quaternion; line: ReturnType<typeof orbitLine>; air?: AirMaterial; angle: number }>();
+  private moon: THREE.Mesh<THREE.BufferGeometry, BodyMaterial>;
   private moonLine: ReturnType<typeof orbitLine>;
   private moonAngle = 0;
   private swarm: Swarm;
-  private belt: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  private belt: AsteroidBelt;
   private beams = new Beams(96, 6);
   private dyn = new THREE.Group();
   private asteroids = new Map<string, THREE.Object3D>();
@@ -92,7 +131,7 @@ export class SystemScene3D implements Scene3D {
   private ring: THREE.Object3D | null = null;
   private habitat: THREE.Object3D | null = null;
   private hauls: { from: string; to: 'l4' | 'l5'; phase: number }[] = [];
-  private eruptions: { mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>; phase: number }[] = [];
+  private eruptions: { mesh: THREE.Mesh<THREE.BufferGeometry, EruptionMaterial>; phase: number }[] = [];
   private lamps: THREE.MeshBasicMaterial[] = [];
   private labels = new Labels();
   private key = '';
@@ -138,12 +177,13 @@ export class SystemScene3D implements Scene3D {
       line.quaternion.copy(q);
       const holder = new THREE.Group();
       holder.rotation.z = p.tilt;
-      let ball: THREE.Mesh, air: THREE.ShaderMaterial | undefined;
+      let ball: THREE.Mesh, bodyMat: BodyMaterial | undefined, air: AirMaterial | undefined;
       if (p.id === 'earth') {
         holder.add(this.earth.object);
         ball = this.earth.globe;
       } else {
-        ball = new THREE.Mesh(new THREE.SphereGeometry(p.r, 64, 32), bodyMaterial(p.id as BodyKind));
+        bodyMat = bodyMaterial(p.id as BodyKind);
+        ball = new THREE.Mesh(new THREE.SphereGeometry(p.r, 64, 32), bodyMat);
         holder.add(ball);
         if (p.id !== 'mercury') {
           air = p.id === 'venus' ? airMaterial(0xffe2a8, 0.75, 1.14) : airMaterial(0xf2a27a, 0.3, 1.08);
@@ -151,31 +191,31 @@ export class SystemScene3D implements Scene3D {
         }
       }
       this.scene.add(line, holder);
-      this.planets.set(p.id, { def: p, holder, ball, q, line, air, angle: 0 });
+      this.planets.set(p.id, { def: p, holder, ball, bodyMat, q, line, air, angle: 0 });
     }
     this.moon = new THREE.Mesh(new THREE.SphereGeometry(MOON_R, 48, 24), bodyMaterial('moon'));
-    (this.moon.material as THREE.ShaderMaterial).uniforms.uFill.value.setRGB(0.045, 0.06, 0.09);
+    this.moon.material.u.uFill.value.setRGB(0.045, 0.06, 0.09);
     this.moonLine = orbitLine(MOON_ORBIT, { color: 0xb9c2d6, width: 1, opacity: 0.3, base: 0.5 });
     this.scene.add(this.moon, this.moonLine);
     this.swarm = new Swarm(SWARM_R, 0.7);
     this.belt = this.makeBelt();
-    this.scene.add(this.swarm.object, this.belt, this.beams.object, this.dyn, this.flare.object);
+    this.scene.add(this.swarm.object, this.belt.mesh, this.beams.object, this.dyn, this.flare.object);
     // Solar Maximum: eruptions rolling out from the Sun
     const shell = new THREE.SphereGeometry(1, 48, 24);
     for (let i = 0; i < 3; i++) {
       const mesh = new THREE.Mesh(shell, eruptionMaterial());
-      mesh.material.uniforms.uSeed.value = i * 7.3;
+      mesh.material.u.uSeed.value = i * 7.3;
       mesh.visible = false;
       this.eruptions.push({ mesh, phase: i / 3 });
       this.scene.add(mesh);
     }
     // lamps that pulse together: mining lights (warm), yard beacons (cyan), claims' rings take their owner's colour
-    this.lamps = [new THREE.MeshBasicMaterial({ color: 0xffffff }), new THREE.MeshBasicMaterial({ color: 0xffffff })];
+    this.lamps = [new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }), new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false })];
     for (const l of this.lamps) l.userData.shared = true;
   }
 
   /** The asteroid belt: a haze of rocks, each on its own circle (the inner ones lap the outer ones). */
-  private makeBelt() {
+  private makeBelt(): AsteroidBelt {
     const r = rng(5);
     const n = quality.level === 'high' ? 9000 : quality.level === 'medium' ? 6000 : 3500;
     const data = new Float32Array(n * 4);
@@ -185,28 +225,37 @@ export class SystemScene3D implements Scene3D {
       if (Math.abs(au - 2.5) < 0.03 || Math.abs(au - 2.82) < 0.025) au += 0.06;
       data.set([au, r() * Math.PI * 2, (r() + r() - 1) * 9 * au, r()], i * 4);
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('aRock', new THREE.BufferAttribute(data, 4));
-    const m = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      uniforms: { uClock: { value: 0 }, uPx: { value: 1 } },
-      vertexShader: /* glsl */ `attribute vec4 aRock; uniform float uClock, uPx; varying float vK;
-        void main(){
-          float th = aRock.y + uClock * pow(aRock.x, -1.5);
-          vec4 mv = modelViewMatrix * vec4(cos(th) * aRock.x * ${AU.toFixed(1)}, aRock.z, sin(th) * aRock.x * ${AU.toFixed(1)}, 1.0);
-          gl_Position = projectionMatrix * mv;
-          gl_PointSize = (1.2 + aRock.w * aRock.w * 1.6) * uPx;
-          // a few catch the light; the rest are dust in it
-          vK = (0.03 + 0.3 * pow(aRock.w, 5.0)) * smoothstep(40.0, 200.0, -mv.z);
-        }`,
-      fragmentShader: /* glsl */ `varying float vK;
-        void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(vec3(0.95, 0.82, 0.68) * vK * (1.0 - smoothstep(0.2, 1.0, d)), 1.0);
-          ${OUTPUT} }`,
+
+    const rockAttr = new THREE.InstancedBufferAttribute(data, 4);
+    const uClock = uniform(0);
+    const uPx = uniform(1);
+    const aRock = instancedBufferAttribute(rockAttr) as unknown as Node<'vec4'>;
+
+    const th = aRock.y.add(uClock.mul(pow(max(aRock.x, 0.1), -1.5)));
+    const p = vec3(cos(th).mul(aRock.x).mul(AU), aRock.z, sin(th).mul(aRock.x).mul(AU));
+    const mv = modelViewMatrix.mul(vec4(p, 1.0));
+    const sizePx = float(1.2).add(aRock.w.mul(aRock.w).mul(1.6)).mul(uPx);
+    // a few catch the light; the rest are dust in it
+    const kVal = float(0.03).add(pow(max(aRock.w, 0.0), 5.0).mul(0.3)).mul(smoothstep(40.0, 200.0, mv.z.negate()));
+    const vK = varying(kVal, 'vBeltK');
+
+    const field = createSpriteField({
+      count: n,
+      sizeAttenuation: false,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      positionNode: p,
+      scaleNode: pointSizeToSpriteScale(sizePx),
+      colorNode: Fn(() => {
+        const d = length(uv().sub(0.5)).mul(2.0);
+        return vec3(0.95, 0.82, 0.68).mul(vK).mul(float(1.0).sub(smoothstep(0.2, 1.0, d)));
+      })(),
+      opacityNode: float(1.0),
     });
-    const p = new THREE.Points(g, m);
-    p.frustumCulled = false;
-    return p;
+    field.geometry.setAttribute('aRock', rockAttr);
+
+    return { mesh: field.mesh, uClock, uPx };
   }
 
   /** The Earth's angle round its orbit on game day `day`, `clock` days into the scene. */
@@ -221,7 +270,7 @@ export class SystemScene3D implements Scene3D {
     for (const p of this.planets.values()) {
       p.angle = p.def.phase + year / p.def.days;
       p.holder.position.set(Math.cos(p.angle) * p.def.au * AU, 0, Math.sin(p.angle) * p.def.au * AU).applyQuaternion(p.q);
-      p.line.material.uniforms.uHead.value = p.angle;
+      p.line.material.u.uHead.value = p.angle;
     }
   }
 
@@ -317,7 +366,10 @@ export class SystemScene3D implements Scene3D {
       g.add(rock);
       // a claim: a ring in its owner's colour; a foundry: a works on the rock, mining lights across it
       if (a.status >= 2) {
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(size * 1.75, 0.07, 6, 48), new THREE.MeshBasicMaterial({ color: new THREE.Color(a.ownerColor ? PALETTE[a.ownerColor] : '#fbd46e').multiplyScalar(1.6) }));
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(size * 1.75, 0.07, 6, 48),
+          new THREE.MeshBasicMaterial({ color: new THREE.Color(a.ownerColor ? PALETTE[a.ownerColor] : '#fbd46e').multiplyScalar(1.6), fog: false }),
+        );
         ring.rotation.x = Math.PI / 2 - 0.35;
         g.add(ring);
       }
@@ -384,6 +436,8 @@ export class SystemScene3D implements Scene3D {
     const cine = !!this.opts.cinematic;
     if (cine) this.cineT += dt;
     this.clock += dt * DAYS_PER_SEC * (cine ? CINE_PACE : 1);
+    const renderer = (this.game.stage as unknown as { renderer?: THREE.WebGPURenderer }).renderer;
+    if (renderer) this.backdrop.bake(renderer);
     const v = systemView(this.game.view);
     this.rebuild(v);
     const day = v.day;
@@ -392,16 +446,16 @@ export class SystemScene3D implements Scene3D {
     const toSun = new THREE.Vector3();
     for (const p of this.planets.values()) {
       p.ball.rotation.y += dt * p.def.spin;
-      if (p.def.id === 'venus') (p.ball.material as THREE.ShaderMaterial).uniforms.uTime.value = this.time;
+      if (p.def.id === 'venus' && p.bodyMat) p.bodyMat.u.uTime.value = this.time;
     }
     this.earth.light(toSun.copy(earth).negate().normalize(), (this.time * 0.0016) % 1, this.time);
     // the Moon keeps one face to the Earth
     this.moonAngle = cine ? 1.25 + this.cineT * 0.05 + earthAngle : this.time * 0.5;
     this.moon.position.set(Math.cos(this.moonAngle) * MOON_ORBIT, 0, Math.sin(this.moonAngle) * MOON_ORBIT).add(earth);
     this.moon.rotation.y = -this.moonAngle;
-    (this.moon.material as THREE.ShaderMaterial).uniforms.uFillDir.value.copy(earth).sub(this.moon.position).normalize();
+    this.moon.material.u.uFillDir.value.copy(earth).sub(this.moon.position).normalize();
     this.moonLine.position.copy(earth);
-    this.moonLine.material.uniforms.uHead.value = this.moonAngle;
+    this.moonLine.material.u.uHead.value = this.moonAngle;
     // the camera
     const shot = cine ? cineShot(this.cineT, earth, E.def.r, this.shot) : null;
     if (shot) {
@@ -412,8 +466,8 @@ export class SystemScene3D implements Scene3D {
     this.camera.updateMatrixWorld();
     sizeRibbons(this.camera, this.h);
     const lines = shot ? shot.system : 1;
-    for (const p of this.planets.values()) p.line.material.uniforms.uOpacity.value = (p.def.id === 'earth' ? 0.62 : 0.46) * lines;
-    this.moonLine.material.uniforms.uOpacity.value = 0.3 * lines * (1 - THREE.MathUtils.smoothstep(this.camera.position.distanceTo(earth), 300, 900));
+    for (const p of this.planets.values()) p.line.material.u.uOpacity.value = (p.def.id === 'earth' ? 0.62 : 0.46) * lines;
+    this.moonLine.material.u.uOpacity.value = 0.3 * lines * (1 - THREE.MathUtils.smoothstep(this.camera.position.distanceTo(earth), 300, 900));
     // the swarm; where it stands between the viewer and the Sun, the Sun comes through dimmer and redder
     const storm = v.storm ?? 0;
     this.swarm.update(this.time, v.segments, earthAngle, v.damage, shot ? shot.wave : 10, shot ? shot.ribs : 1);
@@ -431,8 +485,8 @@ export class SystemScene3D implements Scene3D {
     const { vis } = sunVisibility(cam, ORIGIN, SUN_R, bodies);
     this.flare.update(this.camera, ORIGIN, vis, (0.9 + storm * 0.5 + Math.sin(this.time * 0.7) * 0.03) * (1 - veil * 0.4) * (1 - near * 0.6), this.tint);
     this.look.bloom = (BLOOM + storm * 0.2) * (1 - near * 0.5) + (shot ? shot.glow : 0);
-    this.belt.material.uniforms.uClock.value = ((this.clock + day) / 365.25) * Math.PI * 2;
-    this.belt.material.uniforms.uPx.value = this.game.stage.scale;
+    this.belt.uClock.value = ((this.clock + day) / 365.25) * Math.PI * 2;
+    this.belt.uPx.value = this.game.stage.scale;
     this.backdrop.resize(this.game.stage.scale);
     // lamps breathe (mining lights warm, beacons cyan and quicker)
     this.lamps[0].color.setRGB(5, 3.2, 1.4).multiplyScalar(0.75 + Math.sin(this.time * 2.1) * 0.25);
@@ -493,7 +547,7 @@ export class SystemScene3D implements Scene3D {
       const k = (this.time * 0.07 + e.phase) % 1;
       e.mesh.scale.setScalar(SUN_R * 1.2 + k * AU * 1.5);
       e.mesh.rotation.set(e.phase * 9, this.time * 0.05 + e.phase * 4, 0);
-      e.mesh.material.uniforms.uK.value = storm * 0.9 * Math.pow(1 - k, 2) * Math.min(1, k * 12);
+      e.mesh.material.u.uK.value = storm * 0.9 * Math.pow(1 - k, 2) * Math.min(1, k * 12);
     }
     this.updateLabels(v, earth);
   }

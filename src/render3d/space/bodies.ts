@@ -7,17 +7,71 @@
  * all under a high Sun, in long shadow near the terminator. Small detail fades out as a body gets
  * small on screen (no shimmer).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  abs,
+  acos,
+  atan,
+  cameraPosition,
+  clamp,
+  cos,
+  cross,
+  dot,
+  exp,
+  float,
+  floor,
+  Fn,
+  fract,
+  fwidth,
+  If,
+  length,
+  Loop,
+  max,
+  min,
+  mix,
+  modelWorldMatrix,
+  modelWorldMatrixInverse,
+  normalize,
+  positionGeometry,
+  pow,
+  sin,
+  smoothstep,
+  step,
+  uniform,
+  uniformArray,
+  varying,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { fbm as fbm2, rng } from '../kit';
 import { quality } from '../quality';
-import { NOISE, OUTPUT } from './glsl';
+import { fbm, hash33, vnoise } from './glsl';
 
 export type BodyKind = 'moon' | 'mercury' | 'mars' | 'venus';
 
+export interface BodyUniforms {
+  readonly uSun: UniformNode<'vec4'>;
+  readonly uLight: UniformNode<'color'>;
+  readonly uFill: UniformNode<'color'>;
+  readonly uFillDir: UniformNode<'vec3'>;
+  readonly uTime: UniformNode<'float'>;
+}
+export type BodyMaterial = THREE.MeshBasicNodeMaterial & { readonly u: BodyUniforms };
+
+export interface AirUniforms {
+  readonly uSun: UniformNode<'vec4'>;
+  readonly uColor: UniformNode<'color'>;
+  readonly uK: UniformNode<'float'>;
+  readonly uShell: UniformNode<'float'>;
+}
+export type AirMaterial = THREE.MeshBasicNodeMaterial & { readonly u: AirUniforms };
+
 const RAD = Math.PI / 180;
 /** A point on the Moon by selenographic longitude (east +) and latitude; the near side faces −x. */
-const sel = (lon: number, lat: number) => new THREE.Vector3(-Math.cos(lat * RAD) * Math.cos(lon * RAD), Math.sin(lat * RAD), Math.cos(lat * RAD) * Math.sin(lon * RAD));
+const sel = (lon: number, lat: number) =>
+  new THREE.Vector3(-Math.cos(lat * RAD) * Math.cos(lon * RAD), Math.sin(lat * RAD), Math.cos(lat * RAD) * Math.sin(lon * RAD));
 /** The lunar seas: where, and how wide (degrees). */
 const MARIA: [number, number, number][] = [
   [-57, 18, 25], [-44, -5, 14], [-16, 33, 18], [17, 28, 11], [31, 8, 13], [59, 17, 8], [51, -8, 10], [35, -15, 6.5], [-17, -21, 11], [-39, -24, 7.5], [-22, 57, 8], [14, 55, 7],
@@ -25,131 +79,55 @@ const MARIA: [number, number, number][] = [
 /** Young craters with bright rays: Tycho, Copernicus, Kepler, Aristarchus, and one on the far side. */
 const RAYS: [number, number, number][] = [[-11, -43, 1.0], [-20, 10, 0.7], [-38, 8, 0.45], [-47, 24, 0.5], [150, 20, 0.6]];
 
-// (everything is worked out in the body's own frame: the light, the eye and the neighbour's glow are brought into it)
-const vertex = /* glsl */ `
-  uniform vec4 uSun; uniform vec3 uFillDir; varying vec3 vP; varying vec3 vL; varying vec3 vV; varying vec3 vF;
-  void main(){
-    vP = position;
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    mat3 home = transpose(mat3(modelMatrix));
-    vL = home * (uSun.w > 0.5 ? uSun.xyz - wp.xyz : uSun.xyz);
-    vV = home * (cameraPosition - wp.xyz);
-    vF = home * uFillDir;
-    gl_Position = projectionMatrix * viewMatrix * wp;
-  }`;
+/** Transform a world-space vector into the body's local frame via transpose(mat3(modelWorldMatrix)). */
+function toHome(v: Node<'vec3'>): Node<'vec3'> {
+  const mat = modelWorldMatrix as unknown as { element(col: number): Node<'vec4'> };
+  return vec3(dot(mat.element(0).xyz, v), dot(mat.element(1).xyz, v), dot(mat.element(2).xyz, v));
+}
 
-const COMMON = /* glsl */ `
-  uniform vec3 uLight, uFill; uniform float uTime;
-  varying vec3 vP; varying vec3 vL; varying vec3 vV; varying vec3 vF;
-  ${NOISE}
-  /** Impact craters scattered at one size (about f across a radius): shallow bowls with raised rims, in radii of the body. */
-  float craters(vec3 p, float f, float seed){
-    vec3 q = p * f, i = floor(q), fr = fract(q); float h = 0.0;
-    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) {
-      vec3 g = vec3(x, y, z), o = hash33(i + g + seed * 13.7);
-      // (most are small)
-      float rad = 0.09 + 0.27 * o.z * o.z * o.z;
-      float d = length(g + 0.15 + o * 0.7 - fr) / rad;
-      if (d < 1.7) h += rad * (-(1.0 - d * d) * step(d, 1.0) * 0.3 + exp(-(d - 1.0) * (d - 1.0) / 0.03) * 0.11);
-    }
-    return h / f;
-  }
-  /** How much of a feature size is left at this many radians a pixel (1 = all of it). */
-  float lod(float f, float px){ return clamp(1.6 - f * px * 4.5, 0.0, 1.0); }`;
+/** Impact craters scattered at one size (about `f` across a radius): shallow bowls with raised rims, in radii of the body. */
+const craters = Fn(
+  ([p, f, seed]: [Node<'vec3'>, Node<'float'>, Node<'float'>]): Node<'float'> => {
+    const q = p.mul(f).toVar();
+    const i = floor(q).toVar();
+    const fr = fract(q).toVar();
+    const h = float(0.0).toVar();
+    Loop(
+      { start: -1, end: 1, type: 'int', condition: '<=' },
+      { start: -1, end: 1, type: 'int', condition: '<=' },
+      ({ i: x, j: y }) => {
+        const fx = float(x);
+        const fy = float(y);
+        for (const z of [-1, 0, 1]) {
+          const g = vec3(fx, fy, float(z));
+          const o = hash33(i.add(g).add(seed.mul(13.7))).toVar();
+          // (most are small)
+          const rad = o.z.mul(o.z).mul(o.z).mul(0.27).add(0.09).toVar();
+          const d = length(g.add(0.15).add(o.mul(0.7)).sub(fr)).div(rad).toVar();
+          If(d.lessThan(1.7), () => {
+            const bowl = float(1.0).sub(d.mul(d)).negate().mul(step(d, 1.0)).mul(0.3);
+            const dm1 = d.sub(1.0);
+            const rim = exp(dm1.mul(dm1).negate().div(0.03)).mul(0.11);
+            h.addAssign(rad.mul(bowl.add(rim)));
+          });
+        }
+      },
+    );
+    return h.div(f);
+  },
+  {
+    name: 'kpCraters',
+    type: 'float',
+    inputs: [
+      { name: 'p', type: 'vec3' },
+      { name: 'f', type: 'float' },
+      { name: 'seed', type: 'float' },
+    ],
+  },
+);
 
-/** Per kind: the height field (`aux` carries what it needs from the albedo pass) and the surface colour. */
-const SURFACE: Record<BodyKind, string> = {
-  moon: /* glsl */ `
-    uniform vec4 uMaria[${MARIA.length}]; uniform vec4 uRays[${RAYS.length}];
-    // aux: how much of a sea this is (young lava: smoother, with far fewer craters than the highlands)
-    float relief(vec3 p, float px, float aux){
-      float young = 1.0 - aux * 0.8;
-      float h = craters(p, 4.0, 1.0) * young * lod(4.0, px);
-      float l2 = lod(10.0, px), l3 = lod(24.0, px);
-      if (l2 > 0.0) h += craters(p, 10.0, 2.0) * young * l2;
-      #ifdef FINE
-      if (l3 > 0.0) h += craters(p, 24.0, 3.0) * (1.0 - aux * 0.5) * l3;
-      #endif
-      return h + (fbm(p * 7.0 + 4.0, 3) - 0.5) * 0.012 * young;
-    }
-    void surface(vec3 p, float px, out vec3 alb, out float h, out float aux){
-      float warp = fbm(p * 3.0 + 2.0, 4) - 0.5;
-      float mare = 0.0;
-      for (int i = 0; i < ${MARIA.length}; i++) {
-        float ang = acos(clamp(dot(p, uMaria[i].xyz), -1.0, 1.0));
-        mare = max(mare, 1.0 - smoothstep(uMaria[i].w * 0.72, uMaria[i].w * 1.08, ang + warp * 0.22));
-      }
-      aux = mare;
-      h = relief(p, px, aux);
-      float hl = fbm(p * 5.0 + 9.0, 5);
-      vec3 high = mix(vec3(0.5, 0.48, 0.45), vec3(0.76, 0.74, 0.7), hl);
-      vec3 low = mix(vec3(0.19, 0.2, 0.22), vec3(0.29, 0.29, 0.3), fbm(p * 9.0, 3));
-      alb = mix(high, low, mare * 0.94);
-      // rayed craters: a bright splash and streaks flung across the surface
-      for (int i = 0; i < ${RAYS.length}; i++) {
-        vec3 c = uRays[i].xyz; float ang = acos(clamp(dot(p, c), -1.0, 1.0));
-        vec3 e1 = normalize(cross(c, vec3(0.0, 1.0, 0.1))), e2 = cross(c, e1);
-        float py = dot(p, e2), px = dot(p, e1), phi = atan(py, abs(px) + abs(py) > 1e-7 ? px : 1.0);
-        float streak = pow(vnoise(vec3(cos(phi), sin(phi), float(i)) * 5.0), 3.0);
-        float reach = uRays[i].w;
-        alb += vec3(0.3) * (streak * exp(-ang / (0.42 * reach)) * smoothstep(0.02, 0.06, ang) * 1.6 + exp(-ang * ang / 0.0012) * 0.8) * reach;
-      }
-      // fresh rock on the rims
-      alb *= 1.0 + max(h, 0.0) * 9.0;
-    }`,
-  mercury: /* glsl */ `
-    float relief(vec3 p, float px, float aux){
-      float young = 1.0 - aux * 0.6;
-      float h = craters(p, 3.5, 5.0) * 1.2 * young * lod(3.5, px);
-      float l2 = lod(9.0, px), l3 = lod(22.0, px);
-      if (l2 > 0.0) h += craters(p, 9.0, 6.0) * 1.1 * young * l2;
-      #ifdef FINE
-      if (l3 > 0.0) h += craters(p, 22.0, 7.0) * l3;
-      #endif
-      return h + (fbm(p * 6.0 + 4.0, 3) - 0.5) * 0.014;
-    }
-    void surface(vec3 p, float px, out vec3 alb, out float h, out float aux){
-      float n = fbm(p * 3.2 + 3.0, 5);
-      aux = smoothstep(0.52, 0.66, fbm(p * 1.7 + 20.0, 4));
-      h = relief(p, px, aux);
-      alb = mix(vec3(0.36, 0.33, 0.3), vec3(0.62, 0.57, 0.5), n);
-      alb = mix(alb, vec3(0.3, 0.27, 0.25), aux * 0.55);
-      // bright young splashes
-      alb += vec3(0.24, 0.22, 0.2) * pow(vnoise(p * 6.0 + 40.0), 7.0) * 3.0;
-      alb *= 1.0 + max(h, 0.0) * 9.0;
-    }`,
-  mars: /* glsl */ `
-    // old ground: gentle relief and worn craters, nothing like the Moon's (aux: the polar caps, smooth ice)
-    float relief(vec3 p, float px, float aux){
-      float h = (fbm(p * 5.5 + 1.0, 4) - 0.5) * 0.03 + (fbm(p * 13.0 + 6.0, 4) - 0.5) * 0.012;
-      float l = lod(9.0, px);
-      if (l > 0.0) h += craters(p, 9.0, 4.0) * 0.8 * l * (1.0 - aux);
-      return h;
-    }
-    void surface(vec3 p, float px, out vec3 alb, out float h, out float aux){
-      float n1 = fbm(p * 1.9 + 5.0, 5), n2 = fbm(p * 5.5 + 1.0, 4), n3 = fbm(p * 13.0 + 6.0, 4);
-      // dark basalt plains wind-swept out of the bright dust, pale dust basins
-      float dark = smoothstep(0.48, 0.62, n1 + (n2 - 0.5) * 0.3) * (1.0 - smoothstep(0.6, 0.95, abs(p.y)));
-      alb = mix(vec3(0.66, 0.3, 0.14), vec3(0.92, 0.58, 0.33), n2 * 0.7 + n3 * 0.3);
-      alb = mix(alb, vec3(0.27, 0.15, 0.11), dark * 0.85);
-      alb = mix(alb, vec3(0.97, 0.7, 0.45), smoothstep(0.6, 0.75, fbm(p * 1.3 + 30.0, 4)) * (1.0 - dark) * 0.5);
-      aux = smoothstep(0.87, 0.93, abs(p.y) + (n2 - 0.5) * 0.1);
-      alb = mix(alb, vec3(0.96, 0.94, 0.92), aux);
-      h = relief(p, px, aux);
-    }`,
-  venus: /* glsl */ `
-    void surface(vec3 p, float px, out vec3 alb, out float h, out float aux){
-      // the cloud tops race round the planet, fastest at the equator: the lanes sweep back towards the poles
-      float a = uTime * 0.035 + (1.0 - p.y * p.y) * 1.7;
-      vec3 q = vec3(p.x * cos(a) - p.z * sin(a), p.y, p.x * sin(a) + p.z * cos(a));
-      float lanes = fbm(vec3(q.x * 1.5, q.y * 5.5, q.z * 1.5) + 2.0, 5);
-      float fine = fbm(vec3(q.x * 4.0, q.y * 15.0, q.z * 4.0) + 8.0, 4);
-      float v = lanes * 0.68 + fine * 0.32;
-      alb = mix(vec3(0.72, 0.56, 0.3), vec3(0.99, 0.93, 0.76), smoothstep(0.3, 0.72, v));
-      alb = mix(alb, vec3(1.0, 0.96, 0.84), smoothstep(0.78, 0.95, abs(p.y)) * 0.5);
-      h = 0.0; aux = 0.0;
-    }`,
-};
+/** How much of a feature size is left at this many radians a pixel (1 = all of it). */
+const lod = (f: number, px: Node<'float'>): Node<'float'> => clamp(float(1.6).sub(px.mul(f * 4.5)), 0.0, 1.0);
 
 /** Per kind: how dusty the light falls off (Lommel–Seeliger share), how far the relief tilts it, the air's wrap and haze. */
 const LOOK: Record<BodyKind, { dusty: number; bump: number; wrap: number; haze: [number, number, number]; hazeK: number }> = {
@@ -160,75 +138,274 @@ const LOOK: Record<BodyKind, { dusty: number; bump: number; wrap: number; haze: 
 };
 
 /**
- * A world's material. Set `uSun` each frame: xyz = the Sun's position with w = 1, or the direction
- * to it with w = 0. `uFill`/`uFillDir` is light from a neighbour (earthshine on the Moon), in world space.
+ * A world's material. Set `u.uSun` each frame: xyz = the Sun's position with w = 1, or the direction
+ * to it with w = 0. `u.uFill`/`u.uFillDir` is light from a neighbour (earthshine on the Moon), in world space.
  */
-export function bodyMaterial(kind: BodyKind) {
+export function bodyMaterial(kind: BodyKind): BodyMaterial {
   const k = LOOK[kind];
-  return new THREE.ShaderMaterial({
-    defines: quality.level === 'low' ? {} : { FINE: 1 },
-    uniforms: {
-      uSun: { value: new THREE.Vector4(0, 0, 0, 1) }, uLight: { value: new THREE.Color(1.2, 1.15, 1.08) }, uFill: { value: new THREE.Color(0.012, 0.014, 0.02) },
-      uFillDir: { value: new THREE.Vector3(0, 1, 0) }, uTime: { value: 0 },
-      uMaria: { value: MARIA.map(([lon, lat, w]) => new THREE.Vector4(...sel(lon, lat).toArray(), w * RAD)) },
-      uRays: { value: RAYS.map(([lon, lat, w]) => new THREE.Vector4(...sel(lon, lat).toArray(), w)) },
-    },
-    vertexShader: vertex,
-    fragmentShader: /* glsl */ `
-      ${COMMON}
-      ${SURFACE[kind]}
-      void main(){
-        vec3 p = normalize(vP), L = normalize(vL), V = normalize(vV), N = p;
-        float px = length(fwidth(p));
-        vec3 alb; float h, aux;
-        surface(p, px, alb, h, aux);
-        ${k.bump > 0 ? /* glsl */ `
-        // the slope of the height field, from two more soundings a step along the ground, tilts the normal
-        float e = max(px * 0.8, 0.0012), tilt = ${k.bump.toFixed(2)} * lod(4.0, px);
-        if (tilt > 0.0) {
-          vec3 t1 = normalize(cross(p, vec3(0.31, 1.0, 0.17))), t2 = cross(p, t1);
-          N = normalize(p - (t1 * (relief(normalize(p + t1 * e), px, aux) - h) + t2 * (relief(normalize(p + t2 * e), px, aux) - h)) / e * tilt);
-        }` : ''}
-        float ndl = dot(N, L), ndlG = dot(p, L), ndv = max(dot(p, V), 0.0);
-        // airless: a crisp terminator; through air: light creeps round it
-        float term = smoothstep(${(-0.015 - k.wrap).toFixed(3)}, ${(0.06 + k.wrap * 0.9).toFixed(3)}, ndlG);
-        float lam = max(mix(ndl, ndlG * 0.5 + 0.5, ${k.wrap.toFixed(2)}), 0.0);
-        // dust scatters back the way the light came: a full disc is evenly bright, with no dark limb
-        float seel = min(2.0 * lam / (lam + ndv + 0.001), 1.5);
-        float diff = mix(lam, seel, ${k.dusty.toFixed(2)}) * term;
-        vec3 c = alb * (uLight * diff + uFill * (0.6 + 0.4 * dot(p, normalize(vF))));
-        // haze piling up towards the limb on the sunlit side
-        c += vec3(${k.haze.join(', ')}) * pow(max(1.0 - ndv, 0.0), 3.0) * smoothstep(-0.1, 0.35, ndlG) * ${k.hazeK.toFixed(2)};
-        gl_FragColor = vec4(c, 1.0);
-        ${OUTPUT}
-      }`,
-  });
+  const fine = quality.level !== 'low';
+
+  const u: BodyUniforms = {
+    uSun: uniform(new THREE.Vector4(0, 0, 0, 1)),
+    uLight: uniform(new THREE.Color(1.2, 1.15, 1.08)),
+    uFill: uniform(new THREE.Color(0.012, 0.014, 0.02)),
+    uFillDir: uniform(new THREE.Vector3(0, 1, 0)),
+    uTime: uniform(0),
+  };
+
+  const mariaVecs = kind === 'moon' ? MARIA.map(([lon, lat, w]) => new THREE.Vector4(...sel(lon, lat).toArray(), w * RAD)) : null;
+  const rayVecs = kind === 'moon' ? RAYS.map(([lon, lat, w]) => new THREE.Vector4(...sel(lon, lat).toArray(), w)) : null;
+  const uMaria = mariaVecs ? uniformArray(mariaVecs, 'vec4') : null;
+  const uRays = rayVecs ? uniformArray(rayVecs, 'vec4') : null;
+
+  const reliefLayout = {
+    name: `kpRelief_${kind}`,
+    type: 'float',
+    inputs: [
+      { name: 'p', type: 'vec3' },
+      { name: 'px', type: 'float' },
+      { name: 'aux', type: 'float' },
+    ],
+  };
+
+  // Relief height field helper (reused for the surface sounding and two finite-difference bump soundings).
+  const reliefFn =
+    kind === 'moon'
+      ? Fn(
+          ([p, px, aux]: [Node<'vec3'>, Node<'float'>, Node<'float'>]): Node<'float'> => {
+            const young = float(1.0).sub(aux.mul(0.8)).toVar();
+            const h = craters(p, float(4.0), float(1.0)).mul(young).mul(lod(4.0, px)).toVar();
+            const l2 = lod(10.0, px).toVar();
+            If(l2.greaterThan(0.0), () => {
+              h.addAssign(craters(p, float(10.0), float(2.0)).mul(young).mul(l2));
+            });
+            if (fine) {
+              const l3 = lod(24.0, px).toVar();
+              If(l3.greaterThan(0.0), () => {
+                h.addAssign(craters(p, float(24.0), float(3.0)).mul(float(1.0).sub(aux.mul(0.5))).mul(l3));
+              });
+            }
+            return h.add(fbm(p.mul(7.0).add(4.0), 3).sub(0.5).mul(0.012).mul(young));
+          },
+          reliefLayout,
+        )
+      : kind === 'mercury'
+        ? Fn(
+            ([p, px, aux]: [Node<'vec3'>, Node<'float'>, Node<'float'>]): Node<'float'> => {
+              const young = float(1.0).sub(aux.mul(0.6)).toVar();
+              const h = craters(p, float(3.5), float(5.0)).mul(1.2).mul(young).mul(lod(3.5, px)).toVar();
+              const l2 = lod(9.0, px).toVar();
+              If(l2.greaterThan(0.0), () => {
+                h.addAssign(craters(p, float(9.0), float(6.0)).mul(1.1).mul(young).mul(l2));
+              });
+              if (fine) {
+                const l3 = lod(22.0, px).toVar();
+                If(l3.greaterThan(0.0), () => {
+                  h.addAssign(craters(p, float(22.0), float(7.0)).mul(l3));
+                });
+              }
+              return h.add(fbm(p.mul(6.0).add(4.0), 3).sub(0.5).mul(0.014));
+            },
+            reliefLayout,
+          )
+        : kind === 'mars'
+          ? Fn(
+              ([p, px, aux]: [Node<'vec3'>, Node<'float'>, Node<'float'>]): Node<'float'> => {
+                const h = fbm(p.mul(5.5).add(1.0), 4)
+                  .sub(0.5)
+                  .mul(0.03)
+                  .add(fbm(p.mul(13.0).add(6.0), 4).sub(0.5).mul(0.012))
+                  .toVar();
+                const l = lod(9.0, px).toVar();
+                If(l.greaterThan(0.0), () => {
+                  h.addAssign(craters(p, float(9.0), float(4.0)).mul(0.8).mul(l).mul(float(1.0).sub(aux)));
+                });
+                return h;
+              },
+              reliefLayout,
+            )
+          : null;
+
+  // Everything is worked out in the body's own frame: light, eye and neighbour's glow are brought into it.
+  const wp = modelWorldMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
+  const sunVec = u.uSun.w.greaterThan(0.5).select(u.uSun.xyz.sub(wp), u.uSun.xyz);
+  const vP = varying(positionGeometry, 'vBodyP');
+  const vL = varying(toHome(sunVec), 'vBodyL');
+  const vV = varying(toHome(cameraPosition.sub(wp)), 'vBodyV');
+  const vF = varying(toHome(u.uFillDir), 'vBodyF');
+
+  const mat = new THREE.MeshBasicNodeMaterial({ fog: false });
+  mat.colorNode = Fn(() => {
+    const p = normalize(vP).toVar();
+    const L = normalize(vL).toVar();
+    const V = normalize(vV).toVar();
+    const N = p.toVar();
+    // Hoisted unconditionally at top of fragment shader for WGSL uniform control flow.
+    const px = length(fwidth(p)).toVar();
+
+    const alb = vec3(0.0).toVar();
+    const h = float(0.0).toVar();
+    const aux = float(0.0).toVar();
+
+    if (kind === 'moon' && uMaria && uRays && reliefFn) {
+      const warp = fbm(p.mul(3.0).add(2.0), 4).sub(0.5).toVar();
+      const mare = float(0.0).toVar();
+      Loop(MARIA.length, ({ i }) => {
+        const m = uMaria.element(i) as unknown as Node<'vec4'>;
+        const ang = acos(clamp(dot(p, m.xyz), -1.0, 1.0));
+        mare.assign(max(mare, float(1.0).sub(smoothstep(m.w.mul(0.72), m.w.mul(1.08), ang.add(warp.mul(0.22))))));
+      });
+      aux.assign(mare);
+      h.assign(reliefFn(p, px, aux));
+      const hl = fbm(p.mul(5.0).add(9.0), 5);
+      const high = mix(vec3(0.5, 0.48, 0.45), vec3(0.76, 0.74, 0.7), hl);
+      const low = mix(vec3(0.19, 0.2, 0.22), vec3(0.29, 0.29, 0.3), fbm(p.mul(9.0), 3));
+      alb.assign(mix(high, low, mare.mul(0.94)));
+      // rayed craters: a bright splash and streaks flung across the surface
+      Loop(RAYS.length, ({ i }) => {
+        const r = uRays.element(i) as unknown as Node<'vec4'>;
+        const c = r.xyz.toVar();
+        const ang = acos(clamp(dot(p, c), -1.0, 1.0)).toVar();
+        const rawE1 = cross(c, vec3(0.0, 1.0, 0.1));
+        const e1 = rawE1.div(max(length(rawE1), 1e-5)).toVar();
+        const e2 = cross(c, e1);
+        const py = dot(p, e2);
+        const pxr = dot(p, e1);
+        const phi = atan(py, abs(pxr).add(abs(py)).greaterThan(1e-7).select(pxr, float(1.0)));
+        const streak = pow(max(vnoise(vec3(cos(phi), sin(phi), float(i)).mul(5.0)), 0.0), 3.0);
+        const reach = r.w;
+        const spray = streak
+          .mul(exp(ang.negate().div(reach.mul(0.42))))
+          .mul(smoothstep(0.02, 0.06, ang))
+          .mul(1.6)
+          .add(exp(ang.mul(ang).negate().div(0.0012)).mul(0.8))
+          .mul(reach);
+        alb.addAssign(vec3(0.3).mul(spray));
+      });
+      // fresh rock on the rims
+      alb.mulAssign(float(1.0).add(max(h, 0.0).mul(9.0)));
+    } else if (kind === 'mercury' && reliefFn) {
+      const n = fbm(p.mul(3.2).add(3.0), 5);
+      aux.assign(smoothstep(0.52, 0.66, fbm(p.mul(1.7).add(20.0), 4)));
+      h.assign(reliefFn(p, px, aux));
+      alb.assign(mix(vec3(0.36, 0.33, 0.3), vec3(0.62, 0.57, 0.5), n));
+      alb.assign(mix(alb, vec3(0.3, 0.27, 0.25), aux.mul(0.55)));
+      // bright young splashes
+      alb.addAssign(vec3(0.24, 0.22, 0.2).mul(pow(max(vnoise(p.mul(6.0).add(40.0)), 0.0), 7.0)).mul(3.0));
+      alb.mulAssign(float(1.0).add(max(h, 0.0).mul(9.0)));
+    } else if (kind === 'mars' && reliefFn) {
+      const n1 = fbm(p.mul(1.9).add(5.0), 5);
+      const n2 = fbm(p.mul(5.5).add(1.0), 4).toVar();
+      const n3 = fbm(p.mul(13.0).add(6.0), 4);
+      // dark basalt plains wind-swept out of the bright dust, pale dust basins
+      const dark = smoothstep(0.48, 0.62, n1.add(n2.sub(0.5).mul(0.3)))
+        .mul(float(1.0).sub(smoothstep(0.6, 0.95, abs(p.y))))
+        .toVar();
+      alb.assign(mix(vec3(0.66, 0.3, 0.14), vec3(0.92, 0.58, 0.33), n2.mul(0.7).add(n3.mul(0.3))));
+      alb.assign(mix(alb, vec3(0.27, 0.15, 0.11), dark.mul(0.85)));
+      alb.assign(
+        mix(
+          alb,
+          vec3(0.97, 0.7, 0.45),
+          smoothstep(0.6, 0.75, fbm(p.mul(1.3).add(30.0), 4)).mul(float(1.0).sub(dark)).mul(0.5),
+        ),
+      );
+      aux.assign(smoothstep(0.87, 0.93, abs(p.y).add(n2.sub(0.5).mul(0.1))));
+      alb.assign(mix(alb, vec3(0.96, 0.94, 0.92), aux));
+      h.assign(reliefFn(p, px, aux));
+    } else {
+      // Venus: the cloud tops race round the planet, fastest at the equator: the lanes sweep back towards the poles
+      const a = u.uTime.mul(0.035).add(float(1.0).sub(p.y.mul(p.y)).mul(1.7)).toVar();
+      const ca = cos(a);
+      const sa = sin(a);
+      const q = vec3(p.x.mul(ca).sub(p.z.mul(sa)), p.y, p.x.mul(sa).add(p.z.mul(ca))).toVar();
+      const lanes = fbm(vec3(q.x.mul(1.5), q.y.mul(5.5), q.z.mul(1.5)).add(2.0), 5);
+      const fineN = fbm(vec3(q.x.mul(4.0), q.y.mul(15.0), q.z.mul(4.0)).add(8.0), 4);
+      const v = lanes.mul(0.68).add(fineN.mul(0.32));
+      alb.assign(mix(vec3(0.72, 0.56, 0.3), vec3(0.99, 0.93, 0.76), smoothstep(0.3, 0.72, v)));
+      alb.assign(mix(alb, vec3(1.0, 0.96, 0.84), smoothstep(0.78, 0.95, abs(p.y)).mul(0.5)));
+    }
+
+    if (k.bump > 0 && reliefFn) {
+      // the slope of the height field, from two more soundings a step along the ground, tilts the normal
+      const e = max(px.mul(0.8), 0.0012).toVar();
+      const tilt = lod(4.0, px).mul(k.bump).toVar();
+      If(tilt.greaterThan(0.0), () => {
+        const rawT1 = cross(p, vec3(0.31, 1.0, 0.17));
+        const t1 = rawT1.div(max(length(rawT1), 1e-5)).toVar();
+        const t2 = cross(p, t1).toVar();
+        const dh1 = reliefFn(normalize(p.add(t1.mul(e))), px, aux).sub(h);
+        const dh2 = reliefFn(normalize(p.add(t2.mul(e))), px, aux).sub(h);
+        N.assign(normalize(p.sub(t1.mul(dh1).add(t2.mul(dh2)).div(e).mul(tilt))));
+      });
+    }
+
+    const ndl = dot(N, L);
+    const ndlG = dot(p, L).toVar();
+    const ndv = max(dot(p, V), 0.0).toVar();
+    // airless: a crisp terminator; through air: light creeps round it
+    const term = smoothstep(-0.015 - k.wrap, 0.06 + k.wrap * 0.9, ndlG);
+    const lam = max(mix(ndl, ndlG.mul(0.5).add(0.5), k.wrap), 0.0).toVar();
+    // dust scatters back the way the light came: a full disc is evenly bright, with no dark limb
+    const seel = min(lam.mul(2.0).div(lam.add(ndv).add(0.001)), 1.5);
+    const diff = mix(lam, seel, k.dusty).mul(term);
+    const fillTerm = u.uFill.mul(dot(p, normalize(vF)).mul(0.4).add(0.6));
+    const c = alb.mul(u.uLight.mul(diff).add(fillTerm)).toVar();
+    if (k.hazeK > 0) {
+      // haze piling up towards the limb on the sunlit side
+      c.addAssign(
+        vec3(k.haze[0], k.haze[1], k.haze[2])
+          .mul(pow(max(float(1.0).sub(ndv), 0.0), 3.0))
+          .mul(smoothstep(-0.1, 0.35, ndlG))
+          .mul(k.hazeK),
+      );
+    }
+    return c;
+  })();
+
+  return Object.assign(mat, { u });
 }
 
 /**
  * A halo of air round a planet (a back-face shell `shell` × its radius): a thin bright rim, on the
- * lit side only. Set `uSun` as for the body.
+ * lit side only. Set `u.uSun` as for the body.
  */
-export function airMaterial(color: THREE.ColorRepresentation, strength: number, shell = 1.12) {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, side: THREE.BackSide, blending: THREE.AdditiveBlending,
-    uniforms: { uSun: { value: new THREE.Vector4(0, 0, 0, 1) }, uColor: { value: new THREE.Color(color) }, uK: { value: strength }, uShell: { value: shell } },
-    vertexShader: /* glsl */ `uniform vec4 uSun; uniform float uShell; varying vec3 vP; varying vec3 vCam; varying vec3 vL;
-      void main(){ float pr = length(position) / uShell; vP = position / pr; vCam = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz / pr;
-        // the way to the Sun in the planet's own frame (from its centre: near enough across so small a ball)
-        vL = normalize(transpose(mat3(modelMatrix)) * (uSun.w > 0.5 ? uSun.xyz - modelMatrix[3].xyz : uSun.xyz));
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-    fragmentShader: /* glsl */ `uniform vec3 uColor; uniform float uK, uShell; varying vec3 vP; varying vec3 vCam; varying vec3 vL;
-      void main(){
-        // how close this line of sight passes to the planet, in planet radii
-        vec3 rd = normalize(vP - vCam);
-        vec3 p = vCam + rd * max(-dot(vCam, rd), 0.0);
-        float b = length(p), h = max(b - 1.0, 0.0);
-        float dens = exp(-h / 0.025) * (1.0 - smoothstep((uShell - 1.0) * 0.6, uShell - 1.0, h));
-        gl_FragColor = vec4(uColor * dens * uK * smoothstep(-0.25, 0.3, dot(p / max(b, 1e-4), normalize(vL))), 1.0);
-        ${OUTPUT}
-      }`,
+export function airMaterial(color: THREE.ColorRepresentation, strength: number, shell = 1.12): AirMaterial {
+  const u: AirUniforms = {
+    uSun: uniform(new THREE.Vector4(0, 0, 0, 1)),
+    uColor: uniform(new THREE.Color(color)),
+    uK: uniform(strength),
+    uShell: uniform(shell),
+  };
+
+  const pr = max(length(positionGeometry).div(u.uShell), 1e-5);
+  const vP = varying(positionGeometry.div(pr), 'vAirP');
+  const vCam = varying(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1.0)).xyz.div(pr), 'vAirCam');
+  const modelPos = (modelWorldMatrix as unknown as { element(col: number): Node<'vec4'> }).element(3).xyz;
+  const sunVec = u.uSun.w.greaterThan(0.5).select(u.uSun.xyz.sub(modelPos), u.uSun.xyz);
+  const vL = varying(normalize(toHome(sunVec)), 'vAirL');
+
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.BackSide,
+    blending: THREE.AdditiveBlending,
+    fog: false,
   });
+
+  mat.colorNode = Fn(() => {
+    // how close this line of sight passes to the planet, in planet radii
+    const rd = normalize(vP.sub(vCam)).toVar();
+    const p = vCam.add(rd.mul(max(dot(vCam, rd).negate(), 0.0))).toVar();
+    const b = length(p).toVar();
+    const h = max(b.sub(1.0), 0.0).toVar();
+    const shellThick = u.uShell.sub(1.0);
+    const dens = exp(h.negate().div(0.025)).mul(float(1.0).sub(smoothstep(shellThick.mul(0.6), shellThick, h)));
+    const lit = smoothstep(-0.25, 0.3, dot(p.div(max(b, 1e-4)), normalize(vL)));
+    return u.uColor.mul(dens).mul(u.uK).mul(lit);
+  })();
+
+  return Object.assign(mat, { u });
 }
 
 /** A lumpy, cratered rock about `radius` across its middle (smooth-shaded, with its own albedo in vertex colours). */

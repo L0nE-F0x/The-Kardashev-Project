@@ -7,10 +7,43 @@
  * ember light soaking through, standing in front of the Sun.
  * The sim's twelve arcs (`segments`, each 0..1) fill in order round the ring from just behind Earth.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  abs,
+  atan,
+  cameraPosition,
+  cameraProjectionMatrix,
+  cameraViewMatrix,
+  clamp,
+  cos,
+  cross,
+  dot,
+  exp,
+  float,
+  Fn,
+  fract,
+  instancedBufferAttribute,
+  int,
+  length,
+  max,
+  min,
+  mix,
+  normalize,
+  positionGeometry,
+  pow,
+  reflect,
+  sin,
+  smoothstep,
+  step,
+  uniform,
+  uniformArray,
+  varyingProperty,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { rng } from '../kit';
 import { quality } from '../quality';
-import { OUTPUT } from '../space/glsl';
 import { ribbonUniforms } from '../space/ribbons';
 
 const SEGS = 12;
@@ -18,8 +51,13 @@ const SEGS = 12;
 const BAND = 28, RIBS = [0.34, -0.42, 0.7, -0.86];
 
 export class Swarm {
-  readonly object: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
-  private fill = new Float32Array(SEGS);
+  readonly object: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshBasicNodeMaterial>;
+  private readonly fill: number[] = new Array<number>(SEGS).fill(0);
+  private readonly uLon: UniformNode<'float'> = uniform(0);
+  private readonly uTime: UniformNode<'float'> = uniform(0);
+  private readonly uDamage: UniformNode<'float'> = uniform(0);
+  private readonly uWave: UniformNode<'float'> = uniform(10);
+  private readonly uRibs: UniformNode<'float'> = uniform(0);
 
   /** `radius`: the ring's mean distance from the Sun. `size`: a collector's half-width. */
   constructor(radius: number, size: number) {
@@ -52,66 +90,105 @@ export class Swarm {
     const g = new THREE.InstancedBufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     g.setIndex([0, 1, 2, 0, 2, 3]);
-    g.setAttribute('aOrb', new THREE.InstancedBufferAttribute(orb, 4));
-    g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4));
+    const orbAttr = new THREE.InstancedBufferAttribute(orb, 4);
+    const seedAttr = new THREE.InstancedBufferAttribute(seed, 4);
+    g.setAttribute('aOrb', orbAttr);
+    g.setAttribute('aSeed', seedAttr);
     g.instanceCount = n;
-    const m = new THREE.ShaderMaterial({
+
+    const uFill = uniformArray(this.fill, 'float');
+    const uSize = uniform(size);
+    const vCol = varyingProperty('vec3', 'vSwarmCol');
+    const vUv = varyingProperty('vec2', 'vSwarmUv');
+
+    const m = new THREE.MeshBasicNodeMaterial({
       side: THREE.DoubleSide,
-      uniforms: {
-        ...ribbonUniforms, uFill: { value: this.fill }, uLon: { value: 0 }, uTime: { value: 0 }, uSize: { value: size }, uDamage: { value: 0 },
-        uWave: { value: 10 }, uRibs: { value: 0 },
-      },
-      vertexShader: /* glsl */ `
-        attribute vec4 aOrb, aSeed; uniform float uFill[${SEGS}]; uniform float uLon, uTime, uSize, uPx, uDamage, uWave, uRibs;
-        varying vec3 vCol; varying vec2 vUv;
-        void main(){
-          float rib = step(15.5, aSeed.x), fill = uFill[int(aSeed.x - rib * 16.0 + 0.5)];
-          float grow = mix(smoothstep(aSeed.y, aSeed.y + 0.03, fill), smoothstep(aSeed.y, aSeed.y + 0.03, uRibs) * step(0.5, fill), rib);
-          // where it is: along its circle, the circle tipped over, the tipped circle turned to its node
-          float th = aOrb.w, ci = cos(aOrb.y), si = sin(aOrb.y), nd = aOrb.z + uLon, cn = cos(nd), sn = sin(nd);
-          vec3 p = vec3(cos(th), sin(th) * si, sin(th) * ci);
-          vec3 pos = vec3(p.x * cn - p.z * sn, p.y, p.x * sn + p.z * cn) * aOrb.x;
-          vec3 toCam = cameraPosition - pos; float dist = length(toCam); vec3 V = toCam / dist;
-          // it faces the Sun, tipped a little off true and slowly coning round: the glint comes and goes
-          vec3 S = -normalize(pos);
-          vec3 t1 = normalize(cross(S, vec3(0.0, 1.0, 0.0))), t2 = cross(S, t1);
-          float psi = aSeed.z * 6.2831853 + uTime * (0.22 + aSeed.w * 0.8);
-          vec3 n = normalize(S + (t1 * cos(psi) + t2 * sin(psi)) * (0.1 + 0.55 * fract(aSeed.z * 7.13 + aSeed.w * 3.7)));
-          // the ending's wave: until it passes (counted in radians round the ring from the Earth) a collector lies
-          // feathered, flat in its orbit and edge-on to the Sun, dark; as it passes, it swings to the Sun and flares
-          float lon = aOrb.w + aOrb.z; float away = abs(atan(sin(lon), cos(lon)));
-          float lit = smoothstep(away - 0.02, away + 0.1, uWave), flash = exp(-max(uWave - away, 0.0) * 7.0) * lit;
-          n = normalize(mix(vec3(0.0, 1.0, 0.0) + t1 * (aSeed.z - 0.5) * 0.3, n, lit));
-          vec3 b1 = normalize(cross(n, t1)), b2 = cross(n, b1);
-          // never smaller than a pixel or so (far off they'd shimmer), never in the lens's face
-          float px = dist * uPx, size = max(uSize, px * 0.85);
-          float k = grow * smoothstep(30.0, 70.0, dist) * mix(0.7, 1.0, lit);
-          vec3 wp = pos + (b1 * position.x + b2 * position.y) * size * k;
-          vUv = position.xy;
-          float face = dot(n, V), ndl = max(dot(n, S), 0.0);
-          float spec = pow(max(dot(reflect(-S, n), V), 0.0), 70.0);
-          vec3 front = vec3(1.0, 0.7, 0.28) * (0.2 + 0.5 * ndl) + vec3(1.0, 0.88, 0.66) * spec * 11.0;
-          // from behind, sunlight soaks through the film: brightest looking straight through it at the Sun
-          float through = max(dot(-V, S), 0.0);
-          vec3 back = mix(vec3(0.2, 0.035, 0.012), vec3(0.75, 0.24, 0.07), through * through * through) * (0.55 + 0.45 * ndl) * (0.55 + 0.45 * aSeed.z);
-          vec3 c = (face > 0.0 ? front : back) * min(1.0, (uSize / size) * (uSize / size) + 0.3);
-          c = mix(vec3(0.02, 0.009, 0.005), c, lit) + vec3(1.0, 0.82, 0.5) * flash * 4.5;
-          // knocked dark by the storm: dead, with the odd spark
-          float dead = step(aSeed.w, uDamage);
-          c = mix(c, vec3(0.5, 0.75, 1.0) * step(0.965, fract(uTime * 2.3 + aSeed.z * 31.0)) * 3.0 + c * 0.06, dead);
-          vCol = c;
-          gl_Position = k > 0.001 ? projectionMatrix * viewMatrix * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
-        }`,
-      fragmentShader: /* glsl */ `
-        varying vec3 vCol; varying vec2 vUv;
-        void main(){
-          // a six-sided sail with a darker frame
-          vec2 a = abs(vUv); float hex = max(a.x * 0.866 + a.y * 0.5, a.y);
-          if (hex > 0.94) discard;
-          gl_FragColor = vec4(vCol * (hex > 0.8 ? 0.55 : 1.0), 1.0);
-          ${OUTPUT}
-        }`,
+      fog: false,
     });
+
+    m.vertexNode = Fn(() => {
+      const aOrb = instancedBufferAttribute(orbAttr) as unknown as Node<'vec4'>;
+      const aSeed = instancedBufferAttribute(seedAttr) as unknown as Node<'vec4'>;
+
+      const rib = step(15.5, aSeed.x).toVar();
+      const segIdx = int(clamp(aSeed.x.sub(rib.mul(16.0)).add(0.5), 0.0, SEGS - 1));
+      const fillVal = uFill.element(segIdx) as unknown as Node<'float'>;
+      const grow = mix(
+        smoothstep(aSeed.y, aSeed.y.add(0.03), fillVal),
+        smoothstep(aSeed.y, aSeed.y.add(0.03), this.uRibs).mul(step(0.5, fillVal)),
+        rib,
+      ).toVar();
+
+      // where it is: along its circle, the circle tipped over, the tipped circle turned to its node
+      const th = aOrb.w;
+      const ci = cos(aOrb.y), si = sin(aOrb.y);
+      const nd = aOrb.z.add(this.uLon), cn = cos(nd), sn = sin(nd);
+      const px0 = cos(th), py0 = sin(th).mul(si), pz0 = sin(th).mul(ci);
+      const pos = vec3(px0.mul(cn).sub(pz0.mul(sn)), py0, px0.mul(sn).add(pz0.mul(cn))).mul(aOrb.x).toVar();
+
+      const toCam = cameraPosition.sub(pos);
+      const dist = max(length(toCam), 1e-4).toVar();
+      const V = toCam.div(dist).toVar();
+
+      // it faces the Sun, tipped a little off true and slowly coning round: the glint comes and goes
+      const S = normalize(pos).negate().toVar();
+      const rawT1 = cross(S, vec3(0.0, 1.0, 0.0));
+      const t1 = rawT1.div(max(length(rawT1), 1e-5)).toVar();
+      const t2 = cross(S, t1);
+      const psi = aSeed.z.mul(Math.PI * 2).add(this.uTime.mul(float(0.22).add(aSeed.w.mul(0.8)))).toVar();
+      const cone = fract(aSeed.z.mul(7.13).add(aSeed.w.mul(3.7))).mul(0.55).add(0.1);
+      const nSun = normalize(S.add(t1.mul(cos(psi)).add(t2.mul(sin(psi))).mul(cone)));
+
+      // the ending's wave: until it passes (counted in radians round the ring from the Earth) a collector lies
+      // feathered, flat in its orbit and edge-on to the Sun, dark; as it passes, it swings to the Sun and flares
+      const lon = aOrb.w.add(aOrb.z);
+      const away = abs(atan(sin(lon), cos(lon))).toVar();
+      const lit = smoothstep(away.sub(0.02), away.add(0.1), this.uWave).toVar();
+      const flash = exp(max(this.uWave.sub(away), 0.0).mul(-7.0)).mul(lit);
+      const n = normalize(mix(vec3(0.0, 1.0, 0.0).add(t1.mul(aSeed.z.sub(0.5).mul(0.3))), nSun, lit)).toVar();
+      const rawB1 = cross(n, t1);
+      const b1 = rawB1.div(max(length(rawB1), 1e-5)).toVar();
+      const b2 = cross(n, b1);
+
+      // never smaller than a pixel or so (far off they'd shimmer), never in the lens's face
+      const px = dist.mul(ribbonUniforms.uPx);
+      const sz = max(uSize, px.mul(0.85)).toVar();
+      const k = grow.mul(smoothstep(30.0, 70.0, dist)).mul(mix(float(0.7), float(1.0), lit)).toVar();
+      const wp = pos.add(b1.mul(positionGeometry.x).add(b2.mul(positionGeometry.y)).mul(sz).mul(k));
+      vUv.assign(positionGeometry.xy);
+
+      const face = dot(n, V);
+      const ndl = max(dot(n, S), 0.0).toVar();
+      const spec = pow(max(dot(reflect(S.negate(), n), V), 0.0), 70.0);
+      const front = vec3(1.0, 0.7, 0.28).mul(ndl.mul(0.5).add(0.2)).add(vec3(1.0, 0.88, 0.66).mul(spec).mul(11.0));
+      // from behind, sunlight soaks through the film: brightest looking straight through it at the Sun
+      const through = max(dot(V.negate(), S), 0.0).toVar();
+      const back = mix(vec3(0.2, 0.035, 0.012), vec3(0.75, 0.24, 0.07), through.mul(through).mul(through))
+        .mul(ndl.mul(0.45).add(0.55))
+        .mul(aSeed.z.mul(0.45).add(0.55));
+      const ratio = uSize.div(max(sz, 1e-5));
+      const c0 = face.greaterThan(0.0).select(front, back).mul(min(float(1.0), ratio.mul(ratio).add(0.3)));
+      const c1 = mix(vec3(0.02, 0.009, 0.005), c0, lit).add(vec3(1.0, 0.82, 0.5).mul(flash).mul(4.5)).toVar();
+      // knocked dark by the storm: dead, with the odd spark
+      const dead = step(aSeed.w, this.uDamage);
+      const spark = vec3(0.5, 0.75, 1.0).mul(step(0.965, fract(this.uTime.mul(2.3).add(aSeed.z.mul(31.0))))).mul(3.0);
+      vCol.assign(mix(c1, spark.add(c1.mul(0.06)), dead));
+
+      const clip = cameraProjectionMatrix.mul(cameraViewMatrix.mul(vec4(wp, 1.0)));
+      return k.greaterThan(0.001).select(clip, vec4(2.0, 2.0, 2.0, 1.0));
+    })();
+
+    // a six-sided sail with a darker frame
+    const hexOf = () => {
+      const a = abs(vUv);
+      return max(a.x.mul(0.866).add(a.y.mul(0.5)), a.y);
+    };
+    m.maskNode = hexOf().lessThanEqual(0.94);
+    m.colorNode = Fn(() => {
+      const hex = hexOf();
+      return vCol.mul(hex.greaterThan(0.8).select(float(0.55), float(1.0)));
+    })();
+
     this.object = new THREE.Mesh(g, m);
     this.object.frustumCulled = false;
   }
@@ -124,12 +201,11 @@ export class Swarm {
   update(time: number, segments: number[], earthAngle: number, damage: number, wave = 10, ribs = 1) {
     let sum = 0;
     for (let i = 0; i < SEGS; i++) sum += this.fill[i] = segments[i] ?? 0;
-    const u = this.object.material.uniforms;
     // the ribs string themselves over the Sun as the last arcs of the ring close
-    u.uRibs.value = THREE.MathUtils.smoothstep(sum / SEGS, 0.72, 1) * ribs;
-    u.uTime.value = time;
-    u.uLon.value = earthAngle - 0.09;
-    u.uDamage.value = damage;
-    u.uWave.value = wave;
+    this.uRibs.value = THREE.MathUtils.smoothstep(sum / SEGS, 0.72, 1) * ribs;
+    this.uTime.value = time;
+    this.uLon.value = earthAngle - 0.09;
+    this.uDamage.value = damage;
+    this.uWave.value = wave;
   }
 }

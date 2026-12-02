@@ -8,7 +8,25 @@
  * storm as swollen aurorae and the solar wind breaking round the planet (storm.ts).
  * Click the Moon, a yard or the habitat to go there (as the pixel OrbitScene).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import {
+  cos,
+  dot,
+  exp,
+  float,
+  Fn,
+  instancedBufferAttribute,
+  length,
+  max,
+  pow,
+  sin,
+  smoothstep,
+  uniform,
+  uv,
+  varying,
+  vec3,
+} from 'three/tsl';
 import type { Game } from '../../game/game';
 import type { PixelPointer } from '../../render/stage';
 import type { Scene3D } from '../stage3d';
@@ -25,12 +43,12 @@ import { Labels, type LabelItem } from '../globe/labels';
 import { quality } from '../quality';
 import { Backdrop, galaxyFor } from '../space/backdrop';
 import { Sun, SunFlare, sunVisibility } from '../space/sun';
-import { bodyMaterial } from '../space/bodies';
+import { bodyMaterial, type BodyMaterial } from '../space/bodies';
 import { Beams, orbitLine, sizeRibbons, trails } from '../space/ribbons';
 import { SpaceEarth } from '../space/earth';
 import { Lamps } from '../space/lamps';
 import { spaceLabelStyle } from '../space/labelStyle';
-import { OUTPUT } from '../space/glsl';
+import { createSpriteField, pointSizeToSpriteScale } from '../tsl/sprites';
 import { Fleet } from './stations';
 import { SpaceWeather } from './storm';
 
@@ -52,8 +70,21 @@ function rectennaOf(region: RegionId): [number, number] {
   return [lat - 2.5, lon + 3];
 }
 
+interface DebrisCloud {
+  readonly mesh: THREE.Mesh;
+  readonly geometry: THREE.InstancedBufferGeometry;
+  readonly cap: number;
+  readonly u: {
+    readonly uTime: UniformNode<'float'>;
+    readonly uPx: UniformNode<'float'>;
+    readonly uSun: UniformNode<'vec3'>;
+    readonly uTint: UniformNode<'color'>;
+    readonly uAlarm: UniformNode<'float'>;
+  };
+}
+
 /** Debris and dead satellites: specks on their own orbits that flash as they tumble, dark inside the Earth's shadow. */
-function debrisCloud(n: number) {
+function debrisCloud(n: number): DebrisCloud {
   const orb = new Float32Array(n * 4), seed = new Float32Array(n * 4), r = rng(3);
   for (let i = 0; i < n; i++) {
     const shell = i % 3;
@@ -61,44 +92,71 @@ function debrisCloud(n: number) {
     orb.set([rad, (r() - 0.5) * (shell === 1 ? 0.08 : 1.6), r() * Math.PI * 2, r() * Math.PI * 2], i * 4);
     seed.set([0.2 * Math.pow(LEO / rad, 1.5), r(), r(), r()], i * 4);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-  g.setAttribute('aOrb', new THREE.BufferAttribute(orb, 4));
-  g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 4));
-  const m = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uTime: { value: 0 }, uPx: { value: 1 }, uSun: { value: new THREE.Vector3(1, 0, 0) }, uTint: { value: new THREE.Color(0.9, 0.88, 0.9) }, uAlarm: { value: 0 } },
-    vertexShader: /* glsl */ `attribute vec4 aOrb, aSeed; uniform float uTime, uPx, uAlarm; uniform vec3 uSun; varying float vK;
-      void main(){
-        float th = aOrb.w + uTime * aSeed.x, ci = cos(aOrb.y), si = sin(aOrb.y), cn = cos(aOrb.z), sn = sin(aOrb.z);
-        vec3 p = vec3(cos(th), sin(th) * si, sin(th) * ci);
-        p = vec3(p.x * cn - p.z * sn, p.y, p.x * sn + p.z * cn) * aOrb.x;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-        // a flat face catches the Sun once a tumble; a cascade sets the whole shell flashing
-        float glint = pow(max(sin(uTime * (0.5 + aSeed.y * 2.4 + uAlarm * 3.0) + aSeed.z * 40.0), 0.0), 22.0);
-        float along = dot(p, uSun), lit = along > 0.0 ? 1.0 : smoothstep(${(R * 0.97).toFixed(1)}, ${(R * 1.04).toFixed(1)}, length(p - uSun * along));
-        vK = (0.1 + aSeed.w * 0.12 + glint * (1.6 + uAlarm * 2.0)) * (0.06 + 0.94 * lit);
-        gl_PointSize = (1.4 + aSeed.w * 1.2 + glint * 2.4) * uPx;
-      }`,
-    fragmentShader: /* glsl */ `uniform vec3 uTint; varying float vK;
-      void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(uTint * vK * (1.0 - smoothstep(0.15, 1.0, d)), 1.0);
-        ${OUTPUT} }`,
+
+  const orbAttr = new THREE.InstancedBufferAttribute(orb, 4);
+  const seedAttr = new THREE.InstancedBufferAttribute(seed, 4);
+  const u = {
+    uTime: uniform(0),
+    uPx: uniform(1),
+    uSun: uniform(new THREE.Vector3(1, 0, 0)),
+    uTint: uniform(new THREE.Color(0.9, 0.88, 0.9)),
+    uAlarm: uniform(0),
+  };
+
+  const aOrb = instancedBufferAttribute(orbAttr) as unknown as Node<'vec4'>;
+  const aSeed = instancedBufferAttribute(seedAttr) as unknown as Node<'vec4'>;
+
+  const th = aOrb.w.add(u.uTime.mul(aSeed.x));
+  const ci = cos(aOrb.y), si = sin(aOrb.y), cn = cos(aOrb.z), sn = sin(aOrb.z);
+  const px0 = cos(th), py0 = sin(th).mul(si), pz0 = sin(th).mul(ci);
+  const p = vec3(px0.mul(cn).sub(pz0.mul(sn)), py0, px0.mul(sn).add(pz0.mul(cn))).mul(aOrb.x);
+  // a flat face catches the Sun once a tumble; a cascade sets the whole shell flashing
+  const glint = pow(max(sin(u.uTime.mul(float(0.5).add(aSeed.y.mul(2.4)).add(u.uAlarm.mul(3.0))).add(aSeed.z.mul(40.0))), 0.0), 22.0);
+  const along = dot(p, u.uSun);
+  const lit = along.greaterThan(0.0).select(float(1.0), smoothstep(R * 0.97, R * 1.04, length(p.sub(u.uSun.mul(along)))));
+  const kVal = float(0.1).add(aSeed.w.mul(0.12)).add(glint.mul(float(1.6).add(u.uAlarm.mul(2.0)))).mul(lit.mul(0.94).add(0.06));
+  const vK = varying(kVal, 'vDebrisK');
+  const sizePx = float(1.4).add(aSeed.w.mul(1.2)).add(glint.mul(2.4)).mul(u.uPx);
+
+  const field = createSpriteField({
+    count: n,
+    sizeAttenuation: false,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+    positionNode: p,
+    scaleNode: pointSizeToSpriteScale(sizePx),
+    colorNode: Fn(() => {
+      const d = length(uv().sub(0.5)).mul(2.0);
+      return u.uTint.mul(vK).mul(float(1.0).sub(smoothstep(0.15, 1.0, d)));
+    })(),
+    opacityNode: float(1.0),
   });
-  const p = new THREE.Points(g, m);
-  p.frustumCulled = false;
-  return p;
+  field.geometry.setAttribute('aOrb', orbAttr);
+  field.geometry.setAttribute('aSeed', seedAttr);
+
+  return { mesh: field.mesh, geometry: field.geometry, cap: n, u };
 }
 
+type RectennaMaterial = THREE.MeshBasicNodeMaterial & { readonly u: { readonly uK: UniformNode<'float'> } };
+
 /** The glow on the ground where a beam comes down. */
-function rectennaMaterial() {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uK: { value: 1 } },
-    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv * 2.0 - 1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: /* glsl */ `uniform float uK; varying vec2 vUv;
-      void main(){ float d = length(vUv); gl_FragColor = vec4(vec3(1.0, 0.74, 0.36) * (exp(-d * d * 7.0) * 2.2 + exp(-d * d * 1.6) * 0.35) * (1.0 - smoothstep(0.7, 1.0, d)) * uK, 1.0);
-        ${OUTPUT} }`,
+function rectennaMaterial(): RectennaMaterial {
+  const u = { uK: uniform(1) };
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: false,
   });
+  mat.colorNode = Fn(() => {
+    const vUv = uv().mul(2.0).sub(1.0);
+    const d = length(vUv).toVar();
+    const d2 = d.mul(d);
+    const glow = exp(d2.mul(-7.0)).mul(2.2).add(exp(d2.mul(-1.6)).mul(0.35));
+    return vec3(1.0, 0.74, 0.36).mul(glow).mul(float(1.0).sub(smoothstep(0.7, 1.0, d))).mul(u.uK);
+  })();
+  return Object.assign(mat, { u });
 }
 
 interface Spot { id: string; name: string; at: THREE.Vector3; r: number }
@@ -115,7 +173,7 @@ export class OrbitScene3D implements Scene3D {
   private sunDir = new THREE.Vector3(1, 0, 0);
   private tint = new THREE.Color(1, 1, 1);
   private moonPivot = new THREE.Group();
-  private moon: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  private moon: THREE.Mesh<THREE.BufferGeometry, BodyMaterial>;
   private moonBase = new THREE.Group();
   private moonLine: ReturnType<typeof orbitLine>;
   private lamps = new Lamps(900);
@@ -123,12 +181,12 @@ export class OrbitScene3D implements Scene3D {
   private beams = new Beams(64);
   private dyn = new THREE.Group();
   private sats: ReturnType<typeof trails> | null = null;
-  private debris: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  private debris: DebrisCloud;
   private weather: SpaceWeather;
   private labels = new Labels();
   private key = '';
   private odcs: { obj: THREE.Object3D; phase: number; inc: number; node: number }[] = [];
-  private spsObjs: { obj: THREE.Object3D; ground: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>; lon: number; lat: number; relay: boolean; online: boolean; k: number }[] = [];
+  private spsObjs: { obj: THREE.Object3D; ground: THREE.Mesh<THREE.BufferGeometry, RectennaMaterial>; lon: number; lat: number; relay: boolean; online: boolean; k: number }[] = [];
   private launches: number[] = [];
   private habitats: THREE.Object3D[] = [];
   private yards: { l4: THREE.Group; l5: THREE.Group };
@@ -153,24 +211,24 @@ export class OrbitScene3D implements Scene3D {
     this.scene.add(this.earth.object, this.sun.object, this.flare.object, this.sunLight, this.sunLight.target, new THREE.PointLight(0x7ea6e0, 0.55, 0, 0), new THREE.AmbientLight(0x262c40, 0.4));
     // the Moon on its orbit, one face to the Earth (its near side looks down −x, towards the pivot)
     this.moon = new THREE.Mesh(new THREE.SphereGeometry(MOON_R, 96, 48), bodyMaterial('moon'));
-    this.moon.material.uniforms.uFill.value.setRGB(0.035, 0.05, 0.075);
+    this.moon.material.u.uFill.value.setRGB(0.035, 0.05, 0.075);
     this.moon.position.set(MOON_ORBIT, 0, 0);
     this.moon.add(this.moonBase);
     this.moonLine = orbitLine(MOON_ORBIT, { color: 0xb9c2d6, width: 1.1, opacity: 0.34, base: 0.3 });
-    this.moonLine.material.uniforms.uFade.value.set(500, 1400);
+    this.moonLine.material.u.uFade.value.set(500, 1400);
     this.moonPivot.add(this.moon, this.moonLine);
     this.moonPivot.rotation.x = 5 * RAD;
     this.scene.add(this.moonPivot);
     // the shells: low orbit and the geostationary belt
     for (const [r, op] of [[LEO, 0.2], [GEO, 0.26]] as const) {
       const ring = orbitLine(r, { color: 0x9cc4ea, width: 1.1, opacity: op, base: 1 });
-      ring.material.uniforms.uFade.value.set(HOME_DIST - r, HOME_DIST + r);
+      ring.material.u.uFade.value.set(HOME_DIST - r, HOME_DIST + r);
       this.scene.add(ring);
     }
     this.debris = debrisCloud(quality.level === 'low' ? 1500 : 2800);
     // the magnetic poles sit a little off the Earth's axis (the north one over arctic Canada)
     this.weather = new SpaceWeather(R, dir(-72, 80));
-    this.scene.add(this.debris, this.dyn, this.beams.object, this.lamps.object, this.weather.object);
+    this.scene.add(this.debris.mesh, this.dyn, this.beams.object, this.lamps.object, this.weather.object);
     this.yards = { l4: new THREE.Group(), l5: new THREE.Group() };
     this.moonPivot.add(this.yards.l4, this.yards.l5);
     for (const [g, a] of [[this.yards.l4, 60], [this.yards.l5, -60]] as const) g.position.set(Math.cos(a * RAD) * MOON_ORBIT, 0, -Math.sin(a * RAD) * MOON_ORBIT);
@@ -308,6 +366,8 @@ export class OrbitScene3D implements Scene3D {
     const age = (((Date.now() / 86_400_000 - 10962.77) % synodic) + synodic) % synodic;
     this.moonPivot.rotation.y = Math.atan2(-this.sunDir.z, this.sunDir.x) + (age / synodic) * Math.PI * 2 + Math.PI;
     if (!this.backdrop) this.frame();
+    const renderer = (g.stage as unknown as { renderer?: THREE.WebGPURenderer }).renderer;
+    if (renderer) this.backdrop?.bake(renderer);
     this.rebuild(ov);
     const storm = ex.storm;
     // the camera: a flick keeps turning and settles; left alone, the view drifts slowly round
@@ -336,7 +396,7 @@ export class OrbitScene3D implements Scene3D {
     this.sunLight.position.copy(this.sunDir).multiplyScalar(2000);
     const sunAt = this.sunDir.clone().multiplyScalar(SUN_FAR);
     this.sun.object.position.copy(sunAt);
-    const mu = this.moon.material.uniforms;
+    const mu = this.moon.material.u;
     mu.uSun.value.set(this.sunDir.x, this.sunDir.y, this.sunDir.z, 0);
     mu.uFillDir.value.copy(moonAt).negate().normalize();
     // the Sun through the lens: hidden behind the Earth or the Moon, red where its light skims the air
@@ -363,7 +423,7 @@ export class OrbitScene3D implements Scene3D {
     for (const sp of this.spsObjs) {
       dir(sp.lon, sp.lat, groundAt).multiplyScalar(R * 1.003);
       const k = sp.online ? sp.k * flicker : 0;
-      sp.ground.material.uniforms.uK.value = sp.online ? (0.75 + Math.sin(this.time * 2.4 + sp.lon) * 0.2) * flicker : 0.12;
+      sp.ground.material.u.uK.value = sp.online ? (0.75 + Math.sin(this.time * 2.4 + sp.lon) * 0.2) * flicker : 0.12;
       if (k <= 0) continue;
       this.beams.add(sp.obj.position, groundAt, 0.4, 2.3, sp.relay ? ICE : GOLD, 0.5 * k);
       if (sp.relay) this.beams.add(from.copy(sp.obj.position).addScaledVector(this.sunDir, 900).addScaledVector(sp.obj.position, 0.6), sp.obj.position, 4, 0.5, ICE, 0.22 * k);
@@ -395,13 +455,15 @@ export class OrbitScene3D implements Scene3D {
     this.beams.end();
     // satellites and debris: more glitter the dirtier the shells; a cascade turns it red and frantic
     if (this.sats) {
-      const u = this.sats.material.uniforms;
+      const u = this.sats.material.u;
       u.uTime.value = this.time;
       u.uShadow.value.copy(this.sunDir);
       u.uGain.value = 1.3;
     }
-    const du = this.debris.material.uniforms;
-    this.debris.geometry.setDrawRange(0, Math.min(this.debris.geometry.attributes.position.count, Math.round((ov.debris.leo + ov.debris.geo + ov.debris.cis) * 9 + 80)));
+    const du = this.debris.u;
+    const debrisCount = Math.min(this.debris.cap, Math.round((ov.debris.leo + ov.debris.geo + ov.debris.cis) * 9 + 80));
+    this.debris.geometry.instanceCount = debrisCount;
+    this.debris.mesh.visible = debrisCount > 0;
     du.uTime.value = this.time;
     du.uPx.value = scale;
     du.uSun.value.copy(this.sunDir);
