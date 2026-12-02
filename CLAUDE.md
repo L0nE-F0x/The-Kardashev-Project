@@ -47,24 +47,27 @@ The website is live at https://thekardashevproject.netlify.app (Netlify auto-dep
 
 ## The renderer (SPEC §28, §29)
 
-`play/index.html` → `src/main.ts` builds `Game` with `render3d/stage3d.ts` (three.js) and the scenes behind
-`SceneFactory`. `Game` only knows the `GameStage`/`GameScene` contract (render/stage.ts); keys and the frame loop are
-`game/shell.ts`. main.ts adds `html.edition-3d` before the UI renders (the interface theme is scoped to it). 3D detail =
-`render3d/quality.ts`
+`play/index.html` → `src/main.ts` builds `Game` with `render3d/stage3d.ts` (three.js `WebGPURenderer` + TSL, automatic
+WebGL 2 fallback) and the scenes behind `SceneFactory`. `Game` only knows the `GameStage`/`GameScene` contract
+(render/stage.ts); keys and the frame loop are `game/shell.ts`. main.ts adds `html.edition-3d` before the UI renders
+(the interface theme is scoped to it). 3D detail = `render3d/quality.ts`
 (shadows, AO at half resolution, resolution, MSAA on high only / FXAA below, plants, bevel segments; since v0.11 also
-the blur's quality, the ground bump and the globe's extras: high only where it costs). Auto = high only when the
-webview names a discrete GPU (WebKit never does), else medium, plus adaptive resolution in
-`stage3d.ts` (one frame timed by GPU syncs every 0.7 s; not the frame rate: WebKit caps rAF at 30 in low-power mode).
+the blur's quality, the ground bump and the globe's extras: high only where it costs). Auto = high only when
+`probeGpuInfo()` detects a discrete GPU (plus a 4×4 WebGPU canvas-present probe that automatically falls back to
+WebGL 2 if a driver composites blank frames), else medium, plus adaptive resolution in `stage3d.ts` (one frame timed
+every 0.7 s via WebGPU `resolveTimestampsAsync` / backend timestamp queries).
 Measured on the dev laptop's Intel iGPU on battery, ~1.1 MP: scene ~18 ms, full-res AO +24, 4× MSAA +11, bloom +3.5.
-- **The picture (v0.11, SPEC §29):** `post.ts` = one scene render (HDR + depth) → GTAO from depth → depth-of-field →
-  bloom → one film pass (exposure, neutral or ACES `tone`, sharpen, era grade, contrast, vignette, fade) → FXAA below
-  high. A scene asks through its `look` (`tone`, `exposure`, `dof`, `contrast`, `sharpen`, `saturation`; defaults =
-  neutral, as the globe and space use). `atmosphere.ts` patches three's fog and light chunks for campus scenes (any
-  scene with `scene.fog`): aerial haze, the lamp field (light pools drawn from above into a texture: `lightPool` in
-  kit.ts puts them on `LAMP_LAYER`), sky reflections under roughness 0.6, wet ground; every material gets the shared
-  `atmo` uniforms automatically (an accessor on `Material.prototype.onBeforeCompile`), so pieces need nothing.
-  `campus/sky.ts` = the dome (sun, moon, clouds, stars, aurora) and the light keys by sun altitude (`KEYS`: colours,
-  intensities, haze, exposure). Tune the look there, not per piece.
+- **The picture (v0.11, SPEC §29; WebGPU + TSL 2026-12-02):** `post.ts` = `THREE.RenderPipeline` (HDR `scenePass` +
+  depth) → gated half-res GTAO (`GTAONode` + `DenoiseNode`) → separable depth-of-field blur → bloom → TSL film pass
+  (exposure, neutral or ACES `tone`, sharpen, era grade, contrast, vignette, fade) → FXAA below high. A scene asks
+  through its `look` (`tone`, `exposure`, `dof`, `contrast`, `sharpen`, `saturation`; defaults = neutral, as the globe
+  and space use). `atmosphere.ts` implements campus atmosphere natively in TSL via `scene.fogNode`
+  (`createCampusFogNode`) and `CampusStandardNodeMaterial` / `CampusPhysicalNodeMaterial` (registered on
+  `renderer.library.materialNodes` via `installCampusMaterials`): aerial haze, the lamp field (light pools drawn from
+  above into a `HalfFloatType` `RenderTarget`: `lightPool` in kit.ts puts them on `LAMP_LAYER`), sky reflections under
+  roughness 0.6, wet ground, and drifting cloud shadows (`hasClouds`); scenes without `scene.fogNode` compile all
+  atmosphere code out, so pieces need nothing. `campus/sky.ts` = the TSL dome (sun, moon, clouds, stars, aurora) and
+  the light keys by sun altitude (`KEYS`: colours, intensities, haze, exposure). Tune the look there, not per piece.
 - **Scenes:** `globe/` (globeScene: Earth from `earth.ts` + `bake.ts` (climate, lights) + `space.ts` (stars, Sun,
   aurora) + `markers.ts`: biome/land/relief/region textures + shader with real-time sun, city lights, weather, region
   tints, heat haze; `layerData.ts` = what the layers read from the game (site visibility, cables, lanes, the Charter's
@@ -124,8 +127,9 @@ Measured on the dev laptop's Intel iGPU on battery, ~1.1 MP: scene ~18 ms, full-
   Wheels turn and the front ones steer (v0.15.1): `findWheels` finds them from the mesh when a model loads (the clumps of vertices on the
   ground are the contact patches, a circle fitted to each one's underside gives axle and radius) and marks their
   vertices with `aAxle`; the vehicle's shader turns them by `uCarSpin`. Parked cars share materials (spin 0); a
-  vehicle that drives gets its own through `drivenCar(obj)` (a depth material too, so its shadow's wheels turn) and Traffic
-  sets its `spin.value` (x: turned, y: steered, from the turn being made and the wheelbase). `CAR_GLASS`'s
+  vehicle that drives gets its own through `drivenCar(obj)` (its TSL `positionNode` applies to shadows too, so the
+  shadow's wheels turn without a separate depth material) and Traffic sets its `spin.value` (x: turned, y: steered,
+  from the turn being made and the wheelbase). `CAR_GLASS`'s
   `cab` limits the paint to the front share of the length (the flatbed: its deck and straps are its cab's colour).
 - **How a piece goes up (v0.15.1):** `builtHeight(piece, p)` (pieces.ts) is the height to clip at: it follows how
   much wall there is at each height (a curve made once per piece from its triangles; floors and roofs count a
@@ -134,8 +138,9 @@ Measured on the dev laptop's Intel iGPU on battery, ~1.1 MP: scene ~18 ms, full-
   on; `below` cuts away what is under y. An expansion (`f.upgrade`) keeps the old tier's piece (`Entry.old`) and
   cuts it away from the ground up as the new one rises through it; solar, battery and wind add rows through
   their own `progress` (0.55 → 1). The reactor restart is never clipped (an old plant, cold until it opens).
-  The lab page's `progress=` does the same. The cut is drawn as one (v0.15.2, `cutShader` in pieces.ts, replacing
-  three's clipping chunk; shadows keep the plain clip): where the view ray crosses the cut within a wall's thickness
+  The lab page's `progress=` does the same. The cut is drawn as one (v0.15.2, now `withCutPlane` in `tsl/clip.ts`,
+  called by `clipAbove` in `pieces.ts` via `maskNode`/`maskShadowNode` + `diffuseColorHook`, since `WebGPURenderer`
+  ignores legacy `material.clippingPlanes`): where the view ray crosses the cut within a wall's thickness
   (0.35) of the surface a pixel shows, the pixel is the wall's top, lit level; the rest of the inside is bare. A part
   a piece rebuilds round a model is taken out of the model copy with `cutOutOfModel` (models.ts: the gas plant's hut).
 - **The road's end, doors, the yard (v0.15):** the frontage road ends in a turning circle (`roads.ts`: `bulbAt`,
@@ -160,13 +165,12 @@ Measured on the dev laptop's Intel iGPU on battery, ~1.1 MP: scene ~18 ms, full-
   `1.0 - dot(unitA, unitB)` (it rounds below 0: clamp with `max(…, 0.0)`) and squares written `pow(x, 2.0)` (write
   `x * x`); no `normalize()` of a vector that can vanish; no derivatives or implicit-LOD lookups after a `discard`
   (take `dFdx` first, then `textureGrad`); `centroid` varyings on geometry seen edge-on under MSAA (the aurora). The
-  bloom's high-pass and the blur pass drop non-finite pixels with a bit test (`floatBitsToUint`: a fast-math
-  compiler folded a float compare), so a NaN now shows as a black dot: still find its cause. Check in WebKit, not
-  Chrome: the debug app over the dev server (or `vite preview --port 5317`, the production build) inside a
-  Hyprland of its own (`HYPRLAND_HEADLESS_ONLY=1 Hyprland --config <scratch conf>`: no window on the desktop;
-  start the app with its `WAYLAND_DISPLAY`; read pictures with `stage.frame` + `canvas.toDataURL` over the
-  inspector, or `grim` on its socket), sweeping poses
-  and scanning `game.stage.post.rtScene` (half floats: exponent bits all set) for NaN.
+  bloom's high-pass and the blur pass sanitize non-finite pixels in TSL (`isNaN`/finite guard), so a NaN shows as a
+  black dot: still find its cause. Under WebGPU/WGSL also keep `smoothstep(lo, hi, x)` ascending (`lo < hi`), hoist
+  `fwidth`/`dFdx`/`dFdy` and mipmapped `texture()` outside non-uniform branches (or use explicit `.level(0)`), and
+  guard `acos`/`atan(0, 0)` and `pow(max(x, 0), p)`. Never store Three.js nodes or textures in `material.userData`
+  (`NodeMaterial.copy()` runs `JSON.parse(JSON.stringify(userData))`); register owned textures via `trackTextures()`
+  in `kit.ts`. Check in WebKit/WebGPU if debugging driver-specific NaNs.
 - **Automatic visual checks** (`tools/qa/`, with the dev server and the headless Chrome below running; `PLAYWRIGHT=`
   as for gen:assets, `CDP=` / `BASE=` to point elsewhere): `feetcheck.mjs <sites> [hour]` (feet and wheels on the
   surface), `bumpcheck.mjs <sites>` (nobody inside something solid), `floorcheck.mjs [filter]` (no floor buried
@@ -318,15 +322,18 @@ src/
                   the 3D post pass reads the era; pieces, plans, icons and portrait looks name colours by palette key
     endcard.ts    the Type I end card: a 1920×1080 2D canvas over a capture of the ending's solar-system scene
                   (`SystemScene3D.atCardPose`), the run's numbers in the interface typeface, the logo small
-  render3d/   the renderer (three.js): see "The renderer" above
+  render3d/   the renderer (three.js `WebGPURenderer` + TSL, automatic WebGL 2 fallback): see "The renderer" above
+    tsl/          shared TSL helpers: `clip.ts` (plane clipping + `withCutPlane` cap), `math.ts` (safe WGSL helpers),
+                  `sprites.ts` (instanced billboard quad fields replacing `THREE.Points` >1 px for WebGPU point-size parity)
     portraits/    every face in the interface, rendered live from 3D busts: looks.ts (the look data per advisor, CEO,
                   delegate, governor; ages; `bitModel(gen)`; no three.js, safe for the sim and tests), portraits.ts (the
                   API panels call: `portraitUrl(id, mood, bitGen, age)`, `ceoPortraitUrl`, `governorPortraitUrl`; returns a
                   URL at once, a cached JPEG or, past 16 ms of new faces in one render pass, a stand-in that is swapped
-                  when the bust is ready; `warmPortraits()` runs behind the loading screen), studio.ts (one extra
-                  WebGL renderer, 240 px, read back with readPixels: toDataURL on an antialiased canvas dropped
-                  meshes in Chrome), head / hair / dress / backdrop / bust (people: five moods, four ages, 30 hair
-                  styles, the extras), bit.ts (Bit's generations 0–11), avatars.ts (Apex, Weft, Sapling, Chorus)
+                  when the bust is ready; `warmPortraits()` runs behind the loading screen), studio.ts (one extra 240 px
+                  `WebGPURenderer` sharing `probeGpuInfo()`, rendering 480×480 HDR into a `RenderTarget` and developing via
+                  a TSL `QuadMesh` pass onto a non-MSAA canvas for synchronous `toDataURL`), head / hair / dress / backdrop /
+                  bust (people: five moods, four ages, 30 hair styles, the extras), bit.ts (Bit's generations 0–11),
+                  avatars.ts (Apex, Weft, Sapling, Chorus)
   game/
     game.ts       orchestrator: state, clock, scenes, slots, settings, tutorial, menu/tour, UI subscriptions, sound
     tutorial.ts   Bit's guided steps (20 since v0.9: the loop, the dock, a typical day, How to play): text, target (`data-tut`
@@ -376,8 +383,8 @@ src/
               pitch, a bento, the five acts (each with its era's colour: the nav's K read-out climbs 0.7290 → 1.0000
               and `body[data-era]` moves the accent as they scroll past; a rail beside them from 1500 px), the five
               interface looks in tabs, a gallery (two 2×2 shots + seven: keep the count so the grid has no holes), the
-              K scale with the game's own globe (`globe3d.ts`, baked when the section is near; without WebGL
-              public/globe.png), extras, the three latest CHANGELOG releases, the closer. **Steam only, no downloads**
+              K scale with the game's own globe (`globe3d.ts`, `WebGPURenderer` + WebGL 2 fallback baked when the section
+              is near; without GPU public/globe.png), extras, the three latest CHANGELOG releases, the closer. **Steam only, no downloads**
               (the user, 2026-11-22): every button reads `STEAM_APP_ID` in `landing/steam.ts`: empty = "Coming soon
               to Steam" badges; set = "Wishlist on Steam" links and Steam's widget in the closer. Every picture is a
               still from `tools/trailer/capture.mjs all --still` (4K PNGs) saved as 1920 + 960 (`-sm`) WebP; the reel
@@ -413,7 +420,9 @@ electron/     Electron (Chromium) desktop shell (`main.mjs`, `preload.cjs`, `sav
               `icons/*`, packaged via `electron-builder.json` into `dist-desktop/`). Serves `dist/` over an isolated
               `app://localhost` origin with `--autoplay-policy=no-user-gesture-required` (title music plays on launch)
               and `--ignore-gpu-blocklist`. `gpu.mjs` manages Settings → Display → Graphics card (`<userData>/gpu.json`,
-              25 s trial + auto-revert, real hardware GPU counting across Windows/Linux/macOS). In-app updates use
+              25 s trial + auto-revert, real hardware GPU counting across Windows/Linux/macOS) and, on Linux, enables
+              Vulkan (`--use-angle=vulkan` + `Vulkan` feature, opt out via `KP_NO_VULKAN=1`) for hardware WebGPU while
+              leaving Windows (D3D12) and macOS (Metal) on their defaults. In-app updates use
               `electron-updater` (`latest.yml` / `latest-mac.yml` / `latest-linux.yml` on GitHub Releases) and are
               automatically disabled when `KP_STEAM=1` or Steam's runtime (`SteamAppId` / `steam_appid.txt`) is active.
 tools/gen-worldmap.mjs   Natural Earth → region/biome rasters (two LODs, RLE)
@@ -538,7 +547,8 @@ tools/gen-assets.ts      brand assets + desktop icons (ICO/ICNS writers in-file)
   moving). Switch scenes with `stage.setScene(scene, zoom)` (zoom 1 for the wide views, 2 for campuses: it only sizes
   the interface's `--px` hairlines). Frame pacing lives in `game/shell.ts` (1:1 native display vsync up to ~240 Hz,
   30 fps with Battery saver or when calm; `F11` toggles fullscreen). Adaptive resolution in `stage3d.ts` uses
-  non-blocking `EXT_disjoint_timer_query_webgl2` GPU frame timing.
+  non-blocking `WebGPURenderer` timestamp queries (`resolveTimestampsAsync`, guarded by `hasTimestamp`) with wall-clock
+  fallback when unavailable.
 - **Settings:** add the field + default in `save/settings.ts`, the control in `ui/menu/SettingsScreen.tsx`, and apply
   it in `game.updateSettings` (CSS-level ones in `applyCssSettings`).
 - **Save compatibility:** adding optional fields → default them in `save/save.ts#migrate`. Breaking changes →
@@ -629,6 +639,14 @@ The theme song: drop an MP3 at `public/audio/theme.mp3` and the main menu plays 
 | Re-tune Act V pacing | `tests/act5.test.ts` + `tests/helpers/act5bot.ts`; `SYSTEM` numbers (doubling by dial, seed size, segments, dividend, eraStopK), the reach slowdown in `sim/foundries.ts#growthMult`, planner limits in `sim/eras.ts` |
 
 ## Known gaps / next (see SPEC §12, §16, §17, §18, §19, §20)
+
+**Handoff (2026-12-02 — Completed): WebGPURenderer + TSL migration.**
+Migrated the entire 3D renderer from legacy `WebGLRenderer` + raw GLSL to Three.js `WebGPURenderer` + TSL (`three/webgpu`, `three/tsl`, with automatic WebGL 2 fallback) on local `main` (unpushed):
+- **Core renderer, post & atmosphere:** Migrated `Stage3D`, `Post` (`THREE.RenderPipeline`, gated half-res `GTAONode` + `DenoiseNode`, separable DoF blur, `BloomNode`, TSL film/era grading, `FXAANode`), `atmosphere.ts` (`CampusStandardNodeMaterial`/`CampusPhysicalNodeMaterial` + `scene.fogNode` + `LampField`), `kit.ts` (`trackTextures`), `lab.ts`, and shared `src/render3d/tsl/` (`clip.ts`, `math.ts`, `sprites.ts`). Replaced `EXT_disjoint_timer_query_webgl2` with `resolveTimestampsAsync` + fallback timing.
+- **Complete shader, sprite, clipping & tool migration:** Migrated all 47 custom shader files across `campus/`, `campus/sets/`, `globe/`, `orbit/`, `space/`, `system/`, `models.ts`, `pieces.ts`, `portraits/`, `landing/globe3d.ts`, `render/endcard.ts`, and `tools/brand/` (`icon.ts`, `logo.ts`), plus all 16 particle systems (instanced billboard sprites) and TSL plane/cut clipping (`withCutPlane`). Zero legacy WebGL/GLSL API calls (`ShaderMaterial`, `onBeforeCompile`, `WebGLRenderer`, `clippingPlanes`, `PointsMaterial`, etc.) remain in `src/` or `tools/`.
+- **Electron, safety probes & capture fixes:** Added Linux Vulkan Electron switches in `electron/gpu.mjs` (`--use-angle=vulkan` + `Vulkan` feature, opt-out via `KP_NO_VULKAN=1`, plus discrete-GPU unit tests); added a 4×4 WebGPU canvas-present probe + compatibility-adapter retry in `quality.ts` (`probeGpuInfo()`, shared by `Stage3D`, `portraits/studio.ts`, and `landing/globe3d.ts`) so drivers with blank WebGPU canvas compositing automatically fall back to hardware WebGL 2; fixed same-frame `Stage3D.capture()` (`Post.render()` advances `nodeFrame.frameId` on duplicate-frame renders so Photo Mode and End Card captures never read empty freshly-resized targets).
+- **Verification:** `tsc --noEmit` (0 errors), `vitest run` (27 passed | 1 skipped, 156 passed | 7 skipped incl. `tests/desktop-shell.test.ts` and `tests/gpu-probe.test.ts`), both `vite build` + `KP_TARGET=site vite build` (0 warnings), full visual parity vs WebGL2 baselines across Acts I–V + portraits + landing globe on hardware WebGPU (AMD RADV) and WebGL 2 fallback (RTX 5070 Ti), Electron 45.3.4 app smoke (RADV WebGPU + `KP_NO_VULKAN=1` WebGL 2), all QA suites (`floorcheck`, `doorcheck`, `feetcheck`, `bumpcheck`, full 5-act `fullplay.js` with 0 issues, `/play/lab.html`, brand tools, multi-scene disposal stress test), and live 3-mode verification of the canvas-present probe + same-frame `Stage3D.capture()`.
+- **Next manual check on real desktop:** Verify Electron on a real Wayland/X11 NVIDIA desktop session (outside headless Ozone, where NVIDIA 615.78.08 headless Vulkan hit Chromium's `VulkanImageBacking` blank-canvas bug and auto-fell back cleanly to hardware WebGL 2 via the probe).
 
 **SPEC §27 = the Steam ideas list** (ten proposals from 2026-11-08, not agreed yet): the reference for Steam planning.
 
