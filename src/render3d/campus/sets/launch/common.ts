@@ -3,10 +3,13 @@
  * velocity, drag, growth and heat), the heavy lifter in a builder's livery, lattice towers and
  * masts, and painted text that wraps round a tank or a booster.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import { float, instancedBufferAttribute, uv } from 'three/tsl';
 import { col, Kit, rng, withClouds, type Paint } from '../../../kit';
 import { plumeUniforms } from '../../../fx';
 import type { Env } from '../../../pieces';
+import { createSpriteField, pointSizeToSpriteScale, type SpriteField } from '../../../tsl/sprites';
 import { CH, V } from '../geneva/common';
 
 export { V };
@@ -26,6 +29,7 @@ function puffTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   puffTex = new THREE.CanvasTexture(c);
+  puffTex.userData.shared = true;
   return puffTex;
 }
 
@@ -46,7 +50,7 @@ export interface Puff {
 const DUSK_SMOKE = '#6f5d66';
 
 export class Billow {
-  readonly obj: THREE.Points;
+  readonly obj: THREE.Mesh;
   private n: number;
   private p: Float32Array;
   private v: Float32Array;
@@ -55,7 +59,8 @@ export class Billow {
   private s: Float32Array;
   private heat: Float32Array;
   private next = 0;
-  private mat: THREE.ShaderMaterial;
+  private field: SpriteField;
+  private sizeAttr: THREE.InstancedBufferAttribute;
   private base: THREE.Color;
   constructor(n: number, private o: { color?: Paint; drag?: number; rise?: number; wind?: number; opacity?: number } = {}) {
     this.n = n;
@@ -66,33 +71,34 @@ export class Billow {
     this.s = new Float32Array(n * 2);
     this.heat = new Float32Array(n);
     this.base = col(o.color ?? '#f1eee8').clone();
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('tint', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('extra', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-    this.mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, fog: true,
-      uniforms: {
-        map: { value: puffTexture() }, opacity: { value: o.opacity ?? 0.9 }, scale: plumeUniforms.scale,
-        fogColor: { value: new THREE.Color() }, fogNear: { value: 1 }, fogFar: { value: 2000 },
-      },
-      vertexShader: `attribute vec2 extra; attribute vec3 tint; varying float vA; varying vec3 vC; uniform float scale;
-        #include <fog_pars_vertex>
-        void main(){ vA = extra.y; vC = tint; vec4 mvPosition = modelViewMatrix * vec4(position, 1.0); gl_PointSize = extra.x * scale / -mvPosition.z; gl_Position = projectionMatrix * mvPosition;
-          #include <fog_vertex>
-        }`,
-      fragmentShader: `uniform sampler2D map; uniform float opacity; varying float vA; varying vec3 vC;
-        #include <fog_pars_fragment>
-        void main(){ vec4 t = texture2D(map, gl_PointCoord); float a = t.a * opacity * vA; if (a < 0.004) discard;
-          // a little shading: lit from above, darker underneath
-          float sh = 0.7 + 0.3 * (1.0 - gl_PointCoord.y);
-          gl_FragColor = vec4(vC * sh, a);
-          #include <fog_fragment>
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
+    const sizes = new Float32Array(n);
+    const alphas = new Float32Array(n);
+    const tints = new Float32Array(n * 3);
+    const sizeAttr = new THREE.InstancedBufferAttribute(sizes, 1);
+    const scaleNode = pointSizeToSpriteScale(
+      (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+    );
+    this.field = createSpriteField({
+      count: n,
+      alphas,
+      colors: tints,
+      sizeAttenuation: true,
+      scaleNode,
+      map: puffTexture(),
+      opacity: o.opacity ?? 0.9,
+      depthWrite: false,
+      fog: true,
     });
-    this.obj = new THREE.Points(g, this.mat);
+    this.field.geometry.setAttribute('aBillowSize', sizeAttr);
+    this.sizeAttr = sizeAttr;
+    // Lit from above, darker underneath: quad uv().y = 1 at top, 0 at bottom (opposite of gl_PointCoord.y).
+    const sh = float(0.7).add(uv().y.mul(0.3));
+    this.field.material.colorNode = (
+      instancedBufferAttribute(this.field.colorAttr!) as unknown as Node<'vec3'>
+    ).mul(sh);
+    this.field.material.alphaTest = 0.004;
+    this.field.material.needsUpdate = true;
+    this.obj = this.field.mesh;
     this.obj.frustumCulled = false;
     this.obj.renderOrder = 6;
   }
@@ -117,9 +123,10 @@ export class Billow {
 
   /** `light`: the flame's position and brightness (0 = none), lighting nearby puffs orange. */
   update(e: Env, light: { x: number; y: number; z: number; k: number } | null = null) {
-    const pos = this.obj.geometry.attributes.position as THREE.BufferAttribute;
-    const tint = this.obj.geometry.attributes.tint as THREE.BufferAttribute;
-    const ex = this.obj.geometry.attributes.extra as THREE.BufferAttribute;
+    const pos = this.field.posAttr;
+    const tint = this.field.colorAttr!;
+    const sz = this.sizeAttr;
+    const al = this.field.alphaAttr!;
     const drag = this.o.drag ?? 1.2, rise = this.o.rise ?? 0.8, wind = this.o.wind ?? 1.2;
     const dt = Math.min(0.1, e.dt);
     const damp = Math.exp(-drag * dt);
@@ -131,7 +138,7 @@ export class Billow {
     const dusk = ramp(0.015, 0.11, night) * (1 - ramp(0.5, 0.85, night));
     const br = this.base.clone().lerp(col('#5e6488'), night * 0.78).lerp(col(DUSK_SMOKE), dusk * 0.9);
     for (let i = 0; i < this.n; i++) {
-      if (this.age[i] >= this.life[i]) { ex.setXY(i, 0, 0); continue; }
+      if (this.age[i] >= this.life[i]) { sz.setX(i, 0); al.setX(i, 0); continue; }
       this.age[i] += dt;
       const t = Math.min(1, this.age[i] / this.life[i]);
       const j = i * 3;
@@ -150,11 +157,13 @@ export class Billow {
       h = Math.min(1.6, h);
       tint.setXYZ(i, br.r + h * 2.6, br.g + h * 1.25, br.b + h * 0.35);
       const size = this.s[i * 2] + (this.s[i * 2 + 1] - this.s[i * 2]) * (1 - (1 - t) * (1 - t));
-      ex.setXY(i, size, Math.min(1, t * 10) * Math.pow(1 - t, 1.3));
+      sz.setX(i, size);
+      al.setX(i, Math.min(1, t * 10) * Math.pow(1 - t, 1.3));
     }
     pos.needsUpdate = true;
     tint.needsUpdate = true;
-    ex.needsUpdate = true;
+    sz.needsUpdate = true;
+    al.needsUpdate = true;
   }
 }
 
@@ -346,6 +355,7 @@ function cylinderPatch(r: number, y0: number, h: number, at: number) {
     g.strokeStyle = CH.ring;
     g.stroke();
     patchTex = new THREE.CanvasTexture(c);
+    patchTex.userData.shared = true;
     patchTex.colorSpace = THREE.SRGBColorSpace;
   }
   const w = h;
@@ -368,30 +378,49 @@ function glowTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   glowTex = new THREE.CanvasTexture(c);
+  glowTex.userData.shared = true;
   return glowTex;
 }
 
 /**
  * Engines burning: a column of additive glows (white-hot at the nozzles, orange, then red as it
- * thins) and a wide halo. Points, not meshes, so the ambient-occlusion pass leaves them alone.
- * `set(k)` 0..1 sizes it.
+ * thins) and a wide halo. Rendered as instanced billboard sprites (`depthWrite: false`) so the
+ * ambient-occlusion pass leaves them alone. `set(k)` 0..1 sizes it.
  */
 export function flame() {
   const N = 16;
-  const g = new THREE.BufferGeometry();
-  const pos = new Float32Array((N + 1) * 3), colr = new Float32Array((N + 1) * 3), ex = new Float32Array((N + 1) * 2);
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('tint', new THREE.BufferAttribute(colr, 3));
-  g.setAttribute('extra', new THREE.BufferAttribute(ex, 2));
-  const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { map: { value: glowTexture() }, scale: plumeUniforms.scale },
-    vertexShader: `attribute vec2 extra; attribute vec3 tint; varying float vA; varying vec3 vC; uniform float scale;
-      void main(){ vA = extra.y; vC = tint; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = extra.x * scale / -mv.z; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: `uniform sampler2D map; varying float vA; varying vec3 vC;
-      void main(){ float a = texture2D(map, gl_PointCoord).a * vA; if (a < 0.003) discard; gl_FragColor = vec4(vC * a, a); }`,
+  const pos = new Float32Array((N + 1) * 3);
+  const colr = new Float32Array((N + 1) * 3);
+  const sizes = new Float32Array(N + 1);
+  const alphas = new Float32Array(N + 1);
+  const sizeAttr = new THREE.InstancedBufferAttribute(sizes, 1);
+  const scaleNode = pointSizeToSpriteScale(
+    (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+  );
+  const field = createSpriteField({
+    count: N + 1,
+    positions: pos,
+    colors: colr,
+    alphas,
+    sizeAttenuation: true,
+    scaleNode,
+    map: glowTexture(),
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
   });
-  const pts = new THREE.Points(g, mat);
+  field.geometry.setAttribute('aFlameSize', sizeAttr);
+  // Match legacy `gl_FragColor = vec4(vC * a, a)` with AdditiveBlending (SRC_ALPHA, ONE => vC * a^2).
+  const aNode = field.mapNode!.sample(uv()).a.mul(
+    instancedBufferAttribute(field.alphaAttr!) as unknown as Node<'float'>,
+  );
+  field.material.colorNode = (
+    instancedBufferAttribute(field.colorAttr!) as unknown as Node<'vec3'>
+  ).mul(aNode);
+  field.material.opacityNode = aNode;
+  field.material.alphaTest = 0.003;
+  field.material.needsUpdate = true;
+  const pts = field.mesh;
   pts.frustumCulled = false;
   pts.renderOrder = 7;
   pts.visible = false;
@@ -410,15 +439,18 @@ export function flame() {
         pos[i * 3 + 2] = Math.cos(t * 47 + i * 2.3) * 0.08 * f;
         if (f < 0.25) c.copy(hot).lerp(mid, f / 0.25); else c.copy(mid).lerp(cool, (f - 0.25) / 0.75);
         colr.set([c.r, c.g, c.b], i * 3);
-        ex[i * 2] = (3.4 - f * 1.4 + Math.sin(t * 30 + i) * 0.25) * Math.max(0.35, kk);
-        ex[i * 2 + 1] = (1 - f * 0.85) * 0.9;
+        sizes[i] = (3.4 - f * 1.4 + Math.sin(t * 30 + i) * 0.25) * Math.max(0.35, kk);
+        alphas[i] = (1 - f * 0.85) * 0.9;
       }
       // the halo round the nozzles: wide and soft, strongest at night
       pos.set([0, -2.2, 0], N * 3);
       colr.set([2.2, 1.0, 0.32], N * 3);
-      ex[N * 2] = 8 + kk * (12 + night * 18);
-      ex[N * 2 + 1] = 0.25 + night * 0.5;
-      for (const k of ['position', 'tint', 'extra']) (g.attributes[k] as THREE.BufferAttribute).needsUpdate = true;
+      sizes[N] = 8 + kk * (12 + night * 18);
+      alphas[N] = 0.25 + night * 0.5;
+      field.posAttr.needsUpdate = true;
+      field.colorAttr!.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+      field.alphaAttr!.needsUpdate = true;
     },
   };
 }

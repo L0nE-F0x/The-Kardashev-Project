@@ -2,7 +2,7 @@
  * The sun's share of a megaproject: a GW-scale tracker field (a block of the sea of panels), a
  * concentrated-solar tower over its rings of heliostats, and a grid battery yard.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { col, Kit, lightPool, rng } from '../../../kit';
 import { fenceMesh, type Piece } from '../../../pieces';
 import type { Act3SetOpts } from '../../act3sets';
@@ -237,7 +237,7 @@ export function cspTower(o: Act3SetOpts): Piece {
   g.add(ribMesh);
   // a halo round it and faint shafts of concentrated light from the field (dotted, like the pixel art's)
   const halo = glowPoints([V(tx, recY + 0.5, tz + 0.6), V(tx, recY + 0.5, tz + 0.6)], [26, 9], '#fff0d0', 0.6);
-  g.add(halo);
+  g.add(halo.obj);
   const shaftPts: THREE.Vector3[] = [], shaftSz: number[] = [];
   for (let i = 0; i < 14; i++) {
     const a = (i / 14) * TAU + 0.2, rad = 11 + (i % 4) * 6;
@@ -249,7 +249,7 @@ export function cspTower(o: Act3SetOpts): Piece {
     }
   }
   const shafts = glowPoints(shaftPts, shaftSz, '#fff4dc', 0.1);
-  g.add(shafts);
+  g.add(shafts.obj);
   // the power block: hot and cold salt tanks, steam generator, turbine hall
   const bx = (block.x0 + block.x1) / 2, bz = (block.z0 + block.z1) / 2;
   yard(ground, block.x1 - block.x0, block.z1 - block.z0, bx, bz, P.gravel);
@@ -284,9 +284,9 @@ export function cspTower(o: Act3SetOpts): Piece {
     const day = 1 - e.night;
     recMat.emissiveIntensity = 0.12 + day * 2.4;
     recMat.emissive.copy(col('#ffb070')).lerp(col('#fff3d6'), day);
-    (halo.material as THREE.ShaderMaterial).uniforms.opacity.value = 0.04 + day * 0.55;
-    (shafts.material as THREE.ShaderMaterial).uniforms.opacity.value = day * (0.07 + 0.03 * Math.sin(e.t * 1.3));
-    shafts.visible = day > 0.05;
+    halo.opacity.value = 0.04 + day * 0.55;
+    shafts.opacity.value = day * (0.07 + 0.03 * Math.sin(e.t * 1.3));
+    shafts.obj.visible = day > 0.05;
   });
   return { obj: g, w: W, d: D, h: recY + 8, update: anim.update, ground: () => null };
 }

@@ -5,12 +5,15 @@
  * that flies in clean arcs and falls straight back (no air: no plumes or steam out here). The
  * sun skims the horizon, so `sunDir` finds the scene's light for things that track it.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import { instancedBufferAttribute } from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { col, Kit, rng, type Paint } from '../../../kit';
 import { plumeUniforms } from '../../../fx';
 import { hasModel, loadModels, person } from '../../../models';
 import type { Env } from '../../../pieces';
+import { createSpriteField, pointSizeToSpriteScale, type SpriteField } from '../../../tsl/sprites';
 import { beacon, coolPool, lampHeadMat, pipeRun, warmPool, winMat as windowGlow } from '../../plants2/parts';
 import { lightPool } from '../../../kit';
 import { Ctx, hcyl, LiteKit, mixHex, TAU, V } from '../fusion/common';
@@ -329,7 +332,7 @@ export function crewLander(acc: Paint, hi: Paint, seed: number) {
   return { obj: grp, flame, h: y0 + H + 2.95 };
 }
 /** A pale, nearly clear flame in vacuum. */
-export const flameMat = new THREE.MeshBasicMaterial({ color: col('#dfeaff').clone().multiplyScalar(1.4), transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+export const flameMat = new THREE.MeshBasicMaterial({ color: col('#dfeaff').clone().multiplyScalar(1.4), transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false });
 
 const RoundedBox = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 2, r);
 
@@ -347,6 +350,7 @@ function dustTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 32, 32);
   dustTex = new THREE.CanvasTexture(c);
+  dustTex.userData.shared = true;
   return dustTex;
 }
 /**
@@ -354,34 +358,42 @@ function dustTexture() {
  * under the Moon's gravity (no billowing). `burst` throws a ring of it (a landing, a dig).
  */
 export class Dust {
-  readonly obj: THREE.Points;
+  readonly obj: THREE.Mesh;
   private p: Float32Array;
   private v: Float32Array;
   private age: Float32Array;
   private life: Float32Array;
-  private extra: Float32Array;
+  private sizes: Float32Array;
+  private alphas: Float32Array;
+  private field: SpriteField;
+  private sizeAttr: THREE.InstancedBufferAttribute;
   private next = 0;
   constructor(readonly n = 160, color: Paint = '#c3bcc7', private size = 0.55, private g = 1.62) {
     this.p = new Float32Array(n * 3);
     this.v = new Float32Array(n * 3);
     this.age = new Float32Array(n).fill(99);
     this.life = new Float32Array(n).fill(1);
-    this.extra = new Float32Array(n * 2);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(this.p, 3));
-    geo.setAttribute('extra', new THREE.BufferAttribute(this.extra, 2));
-    const mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false,
-      uniforms: { map: { value: dustTexture() }, color: { value: col(color).clone() }, scale: plumeUniforms.scale },
-      vertexShader: `attribute vec2 extra; varying float vA; uniform float scale;
-        void main(){ vA = extra.y; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = extra.x * scale / -mv.z; gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform sampler2D map; uniform vec3 color; varying float vA;
-        void main(){ vec4 t = texture2D(map, gl_PointCoord); gl_FragColor = vec4(color, t.a * vA);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
+    this.sizes = new Float32Array(n);
+    this.alphas = new Float32Array(n);
+    const sizeAttr = new THREE.InstancedBufferAttribute(this.sizes, 1);
+    const scaleNode = pointSizeToSpriteScale(
+      (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+    );
+    this.field = createSpriteField({
+      count: n,
+      positions: this.p,
+      alphas: this.alphas,
+      sizeAttenuation: true,
+      scaleNode,
+      map: dustTexture(),
+      color: col(color),
+      opacity: 1,
+      depthWrite: false,
+      fog: false,
     });
-    this.obj = new THREE.Points(geo, mat);
+    this.field.geometry.setAttribute('aDustSize', sizeAttr);
+    this.sizeAttr = sizeAttr;
+    this.obj = this.field.mesh;
     this.obj.frustumCulled = false;
     this.obj.renderOrder = 5;
   }
@@ -400,7 +412,7 @@ export class Dust {
   update(e: Env) {
     const dt = Math.min(0.05, e.dt);
     for (let i = 0; i < this.n; i++) {
-      if (this.age[i] > this.life[i]) { this.extra[i * 2 + 1] = 0; continue; }
+      if (this.age[i] > this.life[i]) { this.sizes[i] = 0; this.alphas[i] = 0; continue; }
       this.age[i] += dt;
       const k = i * 3;
       this.v[k + 1] -= this.g * dt;
@@ -409,11 +421,12 @@ export class Dust {
       this.p[k + 2] += this.v[k + 2] * dt;
       if (this.p[k + 1] < 0.05) { this.p[k + 1] = 0.05; this.v[k] *= 0.3; this.v[k + 1] = 0; this.v[k + 2] *= 0.3; }
       const t = this.age[i] / this.life[i];
-      this.extra[i * 2] = this.size * (1 + t * 0.6);
-      this.extra[i * 2 + 1] = Math.min(1, t * 8) * (1 - t) * 0.8;
+      this.sizes[i] = this.size * (1 + t * 0.6);
+      this.alphas[i] = Math.min(1, t * 8) * (1 - t) * 0.8;
     }
-    (this.obj.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (this.obj.geometry.attributes.extra as THREE.BufferAttribute).needsUpdate = true;
+    this.field.posAttr.needsUpdate = true;
+    this.sizeAttr.needsUpdate = true;
+    this.field.alphaAttr!.needsUpdate = true;
   }
 }
 

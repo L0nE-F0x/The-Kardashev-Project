@@ -8,14 +8,16 @@
  * radiators), q 1..3 (a drifting strain: a pulsing red ring round the module, pink windows,
  * jittering arms).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { Kit, rng, type Paint } from '../../../kit';
 import type { Piece } from '../../../pieces';
 import type { Act3SetOpts } from '../../act3sets';
+import type { CampusStandardNodeMaterial } from '../../../atmosphere';
+import { withClipPlanes } from '../../../tsl/clip';
 import { hcyl, pipe } from '../mega/common';
 import {
   Anim, blueprint, clamp, FeedLine, flicker, halo, lit, LocalPlane, paint, parseFlags, plate, radiatorMat, RobotArm, S, SPINE, Sparks, span,
-  spaceTime, spacewalker, timed, truss, V, warnLamp, yardsZ, type BlueShape, type Product, asProduct, glassMat,
+  spaceTime, spacewalker, timed, truss, V, warnLamp, yardsZ, type BlueShape, type ClipPlanes, type Product, asProduct, glassMat,
 } from './common';
 import { productBuild } from './products';
 
@@ -211,10 +213,14 @@ export function moduleBody(k: Kit, rad: Kit, gk: Kit, zs: number, o: { accent: P
 }
 
 /** The window lights: warm and cyan panes; pink and violet ones under a strain; few lit when halted. */
-export function windowLights(g: THREE.Group, ws: [number, number, number][], seed: number, halted: boolean, q: number, clip?: THREE.Plane[]) {
+export function windowLights(g: THREE.Group, ws: [number, number, number][], seed: number, halted: boolean, q: number, clip?: ClipPlanes) {
   const r = rng(seed);
   const cols = q >= 2 ? ['#f7a6c4', '#d08fdc'] : halted ? ['#f7b258', '#f7b258'] : ['#fde9a4', '#a3f0d6'];
-  const mats = cols.map((c) => { const m = lit(c, halted ? 0.9 : 1.6); if (clip) m.clippingPlanes = clip; return m; });
+  const mats = cols.map((c) => {
+    const m = lit(c, halted ? 0.9 : 1.6);
+    if (clip && clip.length) withClipPlanes(m, clip, false);
+    return m;
+  });
   const kits = [new Kit(rng(seed)), new Kit(rng(seed + 1))];
   ws.forEach(([x, y, z], i) => {
     if (halted ? i % 3 !== 0 : r() < 0.18) return;
@@ -282,7 +288,7 @@ export function yardsModule(o: Act3SetOpts): Piece {
   } else finLamp = warnLamp(g, body.topBeacon.x, body.topBeacon.y, body.topBeacon.z, false, 1.1);
   // ── the product on its jig, and the arms ──
   const wall = new LocalPlane(new THREE.Plane(new THREE.Vector3(1, 0, 0), -MOD.hull.x1));
-  const build = productBuild(product, o.seed + 9, [wall.world]);
+  const build = productBuild(product, o.seed + 9, [wall.uniform]);
   build.obj.position.set(MOD.prodX, MOD.railY, zs + MOD.prodZ);
   g.add(build.obj);
   const armA = new RobotArm(4.4, 4.2, 4.4, by1 - 0.3, zs + 1.0, { hang: true, tool: product === 'r' ? 'claw' : 'grip', seed: o.seed + 20, base: 0.9 });
@@ -293,7 +299,7 @@ export function yardsModule(o: Act3SetOpts): Piece {
   const tmpA = V(0, 0, 0), tmpB = V(0, 0, 0), tip = V(0, 0, 0), dir = V(0, 0, 0);
   const restA = V(3.2, 1.2, zs + 4.6), restB = V(11.2, 1.0, zs + 5.0);
   // ── the strain: a pulsing red ring round the module ──
-  let ring: THREE.MeshStandardMaterial | null = null;
+  let ring: CampusStandardNodeMaterial | null = null;
   const ringLamps: ((on: number) => void)[] = [];
   let ringHalo: ReturnType<typeof halo> | null = null;
   if (flags.q) {
@@ -458,11 +464,11 @@ export function yardsCopy(o: Act3SetOpts): Piece {
   const rk = new Kit(rng(o.seed + 4));
   const gk = new Kit(rng(o.seed + 5));
   const body = moduleBody(k, rk, gk, zs, { accent: o.accent, hi: o.hi, n, vseed, product, seed: o.seed });
-  const bodyMat = paint([cut.world]);
+  const bodyMat = paint([cut.uniform]);
   bodyMat.side = THREE.DoubleSide;
   g.add(k.build(bodyMat));
   // the fresh layer: a cyan glow across the hull and the drum at the print line
-  const capMat = new THREE.MeshBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const capMat = new THREE.MeshBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
   const hullCap = new THREE.Mesh(new THREE.PlaneGeometry(H.x1 - H.x0 - 0.2, H.z1 - H.z0 - 0.2).rotateX(-Math.PI / 2), capMat);
   hullCap.position.set((H.x0 + H.x1) / 2, 0, zs + (H.z0 + H.z1) / 2);
   const drumCap = new THREE.Mesh(new THREE.CircleGeometry(Dm.r - 0.05, 24).rotateX(-Math.PI / 2), capMat);
@@ -470,15 +476,13 @@ export function yardsCopy(o: Act3SetOpts): Piece {
   const bayCap = new THREE.Mesh(new THREE.PlaneGeometry(MOD.bay.x1 - MOD.bay.x0, MOD.bay.z1 - MOD.bay.z0).rotateX(-Math.PI / 2), capMat);
   bayCap.position.set((MOD.bay.x0 + MOD.bay.x1) / 2, 0, zs + (MOD.bay.z0 + MOD.bay.z1) / 2);
   for (const c of [hullCap, drumCap, bayCap]) { c.renderOrder = 5; g.add(c); }
-  const radiator = radiatorMat(body.fins[0].y0, body.fins[0].y0, '#e8683c', 2.0, 0.32);
-  radiator.mat.clippingPlanes = [cut.world];
-  radiator.mat.clipShadows = true;
+  const radiator = radiatorMat(body.fins[0].y0, body.fins[0].y0, '#e8683c', 2.0, 0.32, 'y', [cut.uniform]);
   g.add(rk.build(radiator.mat));
   const gm = glassMat.clone();
-  gm.clippingPlanes = [cut.world];
+  withClipPlanes(gm, [cut.uniform], false);
   g.add(gk.build(gm));
-  const winMats = windowLights(g, body.windows, o.seed + 5, false, 0, [cut.world]);
-  const blue = blueprint(body.blue, '#5fd3b5', 0.85, [above.world]);
+  const winMats = windowLights(g, body.windows, o.seed + 5, false, 0, [cut.uniform]);
+  const blue = blueprint(body.blue, '#5fd3b5', 0.85, [above.uniform]);
   g.add(blue);
   // ── the riding beam: print head + two arms hanging from it ──
   const rider = new THREE.Group();
@@ -502,7 +506,8 @@ export function yardsCopy(o: Act3SetOpts): Piece {
   rider.add(armL.root, armR.root);
   const sparks = [0, 1, 2].map((i) => { const s = new Sparks(26, '#fff4c8', '#ff8a3a', 0.3, 3.0, 0.55, o.seed + 40 + i); g.add(s.obj); return s; });
   const warn = warnLamp(g, GX, gy1 + 0.4, GZ, false, 1.1);
-  ((plate(g, `F${n}`, 1.9, -5.4, MOD.hull.y0 + 2.32, zs + MOD.hull.z1 + 0.13, '#5fd3b5', null, 0, 1.0) as THREE.Mesh).material as THREE.Material).clippingPlanes = [cut.world];
+  const fPlate = plate(g, `F${n}`, 1.9, -5.4, MOD.hull.y0 + 2.32, zs + MOD.hull.z1 + 0.13, '#5fd3b5', null, 0, 1.0);
+  (fPlate as THREE.Mesh).material = withClipPlanes(fPlate.material, [cut.uniform], false);
   plate(g, 'PRINTING', 4.2, 0, gy1 + 1.2, GZ + 0.3, '#5fd3b5', '#16141f', 0, 0.9);
   // where the front face is at height y (roughly), for the torches
   const faceZ = (x: number, y: number) => {
@@ -560,7 +565,7 @@ export function yardsCopy(o: Act3SetOpts): Piece {
     for (const m of winMats) m.emissiveIntensity = flicker(e.t, n, flags.storm) ? 0.15 : 1.5;
     radiator.u.uPulse.value = 0.25 + 0.6 * p;
     warn(live ? (Math.sin(e.t * 3.5) > 0 ? 1 : 0.1) : 0.8);
-    (blue.material as THREE.LineBasicMaterial).opacity = 0.6 + 0.25 * Math.sin(e.t * 2.2);
+    (blue.material as THREE.LineBasicNodeMaterial).opacity = 0.6 + 0.25 * Math.sin(e.t * 2.2);
   });
   return { obj: g, w: W, d: D, h: 27, update: timed(g, anim) };
 }

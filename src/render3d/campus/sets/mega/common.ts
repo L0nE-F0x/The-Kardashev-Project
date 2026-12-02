@@ -4,9 +4,12 @@
  * grid gear (transformers, insulators, gantries), pipes, cranes and the animation list every piece
  * keeps. Everything is built with the Kit (bevelled, hand-painted, matte) in the game's palette.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, UniformNode } from 'three/webgpu';
+import { float, instancedBufferAttribute, uv } from 'three/tsl';
 import { col, glowMat, Kit, lightPool, mix, paintMat, poolMat, rng, withClouds, type Paint } from '../../../kit';
 import { plumeUniforms, sign } from '../../../fx';
+import { createSpriteField, pointSizeToSpriteScale } from '../../../tsl/sprites';
 import { person as boxPerson, type Env } from '../../../pieces';
 import { model, person as rigged, type ModelName, type PersonName } from '../../../models';
 
@@ -801,25 +804,59 @@ function softTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   softTex = new THREE.CanvasTexture(c);
+  softTex.userData.shared = true;
   return softTex;
 }
-export function glowPoints(pts: THREE.Vector3[], sizes: number[], color: Paint, opacity = 1) {
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap((p) => [p.x, p.y, p.z]), 3));
-  g.setAttribute('size', new THREE.Float32BufferAttribute(sizes, 1));
-  const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { map: { value: softTexture() }, color: { value: col(color).clone() }, opacity: { value: opacity }, scale: plumeUniforms.scale },
-    vertexShader: `attribute float size; uniform float scale; void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = size * scale / -mv.z; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: `uniform sampler2D map; uniform vec3 color; uniform float opacity; void main(){ float a = texture2D(map, gl_PointCoord).a; gl_FragColor = vec4(color * a * opacity, 1.0);
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>
-    }`,
+export interface GlowPoints {
+  readonly obj: THREE.Mesh;
+  readonly opacity: UniformNode<'float'>;
+  readonly color: UniformNode<'color'>;
+  readonly sizeAttr: THREE.InstancedBufferAttribute;
+}
+export function glowPoints(pts: THREE.Vector3[], sizes: number[], color: Paint, opacity = 1): GlowPoints {
+  const count = pts.length;
+  const alloc = Math.max(1, count);
+  const positions = new Float32Array(alloc * 3);
+  const sizeBuf = new Float32Array(alloc);
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = pts[i].x;
+    positions[i * 3 + 1] = pts[i].y;
+    positions[i * 3 + 2] = pts[i].z;
+    sizeBuf[i] = sizes[i] ?? 1;
+  }
+  const sizeAttr = new THREE.InstancedBufferAttribute(sizeBuf, 1);
+  const scaleNode = pointSizeToSpriteScale(
+    (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+  );
+  const field = createSpriteField({
+    count: alloc,
+    positions,
+    sizeAttenuation: true,
+    scaleNode,
+    map: softTexture(),
+    color: col(color),
+    opacity,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
   });
-  const p = new THREE.Points(g, mat);
-  p.frustumCulled = false;
-  p.renderOrder = 6;
-  return p;
+  field.geometry.setAttribute('aGlowSize', sizeAttr);
+  field.geometry.instanceCount = count;
+  // Match legacy `vec4(color * a * opacity, 1.0)` so opacity > 1 never clamps in blending.
+  field.material.colorNode = field.colorUniform.rgb
+    .mul(field.mapNode!.sample(uv()).a)
+    .mul(field.opacityUniform);
+  field.material.opacityNode = float(1.0);
+  field.material.needsUpdate = true;
+  field.mesh.frustumCulled = false;
+  field.mesh.renderOrder = 6;
+  if (count === 0) field.mesh.visible = false;
+  return {
+    obj: field.mesh,
+    opacity: field.opacityUniform,
+    color: field.colorUniform,
+    sizeAttr,
+  };
 }
 
 /** Plants instanced (code-built trees from trees.ts) with their own material. */

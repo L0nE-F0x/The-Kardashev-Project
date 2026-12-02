@@ -6,11 +6,14 @@
  * colour, suited crews bounding about, and dust sprays that fly in slow ballistic arcs (no air:
  * dust, not steam).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import { instancedBufferAttribute } from 'three/tsl';
 import { col, glowMat, Kit, noise, rng, type Paint } from '../../../kit';
 import { plumeUniforms } from '../../../fx';
 import type { Env, Piece } from '../../../pieces';
 import { hasModel, loadModels, person } from '../../../models';
+import { createSpriteField, pointSizeToSpriteScale, type SpriteField } from '../../../tsl/sprites';
 import { parseFlags, type YardFlags } from '../../planKit';
 import { Anim, V } from '../mega/common';
 
@@ -486,6 +489,7 @@ function puff() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   puffTex = new THREE.CanvasTexture(c);
+  puffTex.userData.shared = true;
   return puffTex;
 }
 export interface SprayOpts {
@@ -512,11 +516,13 @@ export interface SprayOpts {
  * air), spreads and fades. `strength` 0..1 thins it (0 = stopped).
  */
 export class Spray {
-  readonly obj: THREE.Points;
+  readonly obj: THREE.Mesh;
   strength = 1;
   private o: Required<SprayOpts>;
   private age: Float32Array;
   private vel: Float32Array;
+  private field: SpriteField;
+  private sizeAttr: THREE.InstancedBufferAttribute;
   private r: () => number;
   constructor(opts: SprayOpts = {}, seed = 1) {
     this.o = { count: 60, life: 5, dir: V(1, 0.6, 0.2).normalize(), spread: 0.6, speed: [1.2, 3.2], g: 0.35, size: [0.25, 0.9], color: '#9d95a6', opacity: 0.7, additive: false, floor: -99, ...opts };
@@ -525,21 +531,27 @@ export class Spray {
     this.age = new Float32Array(n);
     this.vel = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) { this.age[i] = (i / n) * this.o.life; this.launch(i); }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('extra', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-    const mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: this.o.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
-      uniforms: { map: { value: puff() }, color: { value: col(this.o.color).clone() }, opacity: { value: this.o.opacity }, scale: plumeUniforms.scale },
-      vertexShader: `attribute vec2 extra; varying float vA; uniform float scale;
-        void main(){ vA = extra.y; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = extra.x * scale / -mv.z; gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform sampler2D map; uniform vec3 color; uniform float opacity; varying float vA;
-        void main(){ vec4 t = texture2D(map, gl_PointCoord); gl_FragColor = vec4(color, t.a * opacity * vA);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
+    const sizes = new Float32Array(n);
+    const alphas = new Float32Array(n);
+    const sizeAttr = new THREE.InstancedBufferAttribute(sizes, 1);
+    const scaleNode = pointSizeToSpriteScale(
+      (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+    );
+    this.field = createSpriteField({
+      count: n,
+      alphas,
+      sizeAttenuation: true,
+      scaleNode,
+      map: puff(),
+      color: col(this.o.color),
+      opacity: this.o.opacity,
+      blending: this.o.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      depthWrite: false,
+      fog: false,
     });
-    this.obj = new THREE.Points(g, mat);
+    this.field.geometry.setAttribute('aSpraySize', sizeAttr);
+    this.sizeAttr = sizeAttr;
+    this.obj = this.field.mesh;
     this.obj.frustumCulled = false;
     this.obj.renderOrder = 5;
   }
@@ -555,8 +567,9 @@ export class Spray {
   }
   update(e: Env) {
     const o = this.o;
-    const pos = this.obj.geometry.attributes.position as THREE.BufferAttribute;
-    const ex = this.obj.geometry.attributes.extra as THREE.BufferAttribute;
+    const pos = this.field.posAttr;
+    const sz = this.sizeAttr;
+    const al = this.field.alphaAttr!;
     for (let i = 0; i < o.count; i++) {
       this.age[i] += e.dt;
       if (this.age[i] > o.life) {
@@ -568,10 +581,12 @@ export class Spray {
       const y = Math.max(o.floor, vy * t - 0.5 * o.g * t * t);
       pos.setXYZ(i, vx * t, y, vz * t);
       const k = t / o.life;
-      ex.setXY(i, o.size[0] + (o.size[1] - o.size[0]) * k, Math.min(1, k * 8) * (1 - k) * this.strength);
+      sz.setX(i, o.size[0] + (o.size[1] - o.size[0]) * k);
+      al.setX(i, Math.min(1, k * 8) * (1 - k) * this.strength);
     }
     pos.needsUpdate = true;
-    ex.needsUpdate = true;
+    sz.needsUpdate = true;
+    al.needsUpdate = true;
   }
 }
 

@@ -6,9 +6,10 @@
  * capsules out to the mass driver. `variant` flags: 'h' halted (cold, red lights, a HALT plate),
  * 'q1'..'q3' quarantine (a warning net over the drifting blocks).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { col, paintMat, rng } from '../../../kit';
 import type { Piece } from '../../../pieces';
+import { createClipGroup } from '../../../tsl/clip';
 import type { Act3SetOpts } from '../../act3sets';
 import { astro, beacon, Ctx, floodMast, hcyl, M, printedDome, radiator, TAU, V, LiteKit } from './common';
 import { halo, placard, plasmaMat, tintPool } from '../fusion/common';
@@ -84,20 +85,17 @@ export function moonFoundry(o: Act3SetOpts): Piece {
   const gH = 7.2;
   for (const sx of [-1, 1]) for (const sz of [-1, 1]) k.box(0.36, gH, 0.36, L.acc, px + sx * (pr + 1.0), 0, bz + sz * 3.6, { r: 0.04 });
   for (const sz of [-1, 1]) k.box(2 * pr + 2.4, 0.4, 0.5, L.dark, px, gH - 0.2, bz + sz * 3.6, { r: 0.04 });
-  const printed = new THREE.Group();
+  const localClipPlane = new THREE.Plane(V(0, -1, 0), 2.5);
+  const clipPlane = localClipPlane.clone();
+  const printed = createClipGroup([clipPlane], true);
   const pk = new LiteKit(rng(o.seed + 7));
   printedDome(pk, 0, 0, pr, 5.0, { rz: 3.4 });
-  printed.add(pk.build());
+  const clipMat = paintMat.clone();
+  delete clipMat.userData.shared;
+  clipMat.side = THREE.DoubleSide;
+  printed.add(pk.build(clipMat));
   printed.position.set(px, 0, bz);
   g.add(printed);
-  const clipPlane = new THREE.Plane(V(0, -1, 0), 2.5);
-  const clipMat = (paintMat as THREE.MeshStandardMaterial).clone();
-  clipMat.onBeforeCompile = paintMat.onBeforeCompile;
-  clipMat.customProgramCacheKey = paintMat.customProgramCacheKey;
-  clipMat.clippingPlanes = [clipPlane];
-  clipMat.clipShadows = true;
-  clipMat.side = THREE.DoubleSide;
-  (printed.children[0] as THREE.Mesh).material = clipMat;
   const bridge = new THREE.Group();
   const bk = new LiteKit(rng(o.seed + 8));
   bk.box(0.6, 0.5, 7.6, L.acc, 0, 0, 0, { r: 0.05 });
@@ -168,7 +166,9 @@ export function moonFoundry(o: Act3SetOpts): Piece {
     // the print: rises over 24 s, then a new block starts
     const pu = live ? ((t * 0.042) % 1) : 0.5;
     const ph = 0.3 + pu * 5.0;
-    clipPlane.constant = ph;
+    localClipPlane.constant = ph;
+    printed.updateWorldMatrix(true, false);
+    clipPlane.copy(localClipPlane).applyMatrix4(printed.matrixWorld);
     bridge.position.set(px + Math.cos(t * 1.1) * pr * 0.85, ph + 1.9, bz + Math.sin(t * 0.7) * 1.8);
     noz.position.y = -2.0;
     // the press: up, slam, up

@@ -5,9 +5,12 @@
  * the points the arms should work at), and a finished piece for the outbound's stacks and lanes.
  * Product space: x along the rail, y up from the jig's deck (y = 0), the face toward +z.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { uniform } from 'three/tsl';
 import { Kit, rng, type Paint } from '../../../kit';
-import { blueprint, filmMat, paint, S, TAU, V, type Product } from './common';
+import { CampusStandardNodeMaterial } from '../../../atmosphere';
+import { planeToVec4, withClipPlanes } from '../../../tsl/clip';
+import { blueprint, filmMat, paint, S, TAU, V, type ClipPlanes, type Product } from './common';
 
 export const PRODUCT = { w: 6.4, h: 7.6, ringR: 3.55, ringW: 0.75, plateR: 6.2, plateA: 0.43 };
 
@@ -101,7 +104,7 @@ export interface Build {
  * A product being built on its jig (the jig included). `clip` = planes every material takes (the
  * hull wall the finished product slides through).
  */
-export function productBuild(kind: Product, seed: number, clip: THREE.Plane[]): Build {
+export function productBuild(kind: Product, seed: number, clip: ClipPlanes): Build {
   const g = new THREE.Group();
   const jk = new Kit(rng(seed));
   jig(jk, kind);
@@ -121,10 +124,11 @@ export function productBuild(kind: Product, seed: number, clip: THREE.Plane[]): 
     // the sheet, drawn upward off the roll: a clip plane at its top edge reveals it
     const topLocal = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
     const top = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
+    const topU = uniform(planeToVec4(top));
     const fk = new Kit(rng(seed + 4));
     filmCells(fk, w, h, Y0 + 0.95, seed, 0.05);
     // the leading edge bar the arm pulls (moves with the top)
-    const sheet = fk.build(filmMat({ clip: [...clip, top] }));
+    const sheet = fk.build(filmMat({ clip: [...clip, topU] }));
     prod.add(sheet);
     const bar = new THREE.Group();
     const bk = new Kit(rng(seed + 5));
@@ -137,6 +141,7 @@ export function productBuild(kind: Product, seed: number, clip: THREE.Plane[]): 
       sync() {
         g.updateWorldMatrix(true, false);
         top.copy(topLocal).applyMatrix4(g.matrixWorld);
+        planeToVec4(top, topU.value);
       },
       set(u) {
         topY = Y0 + 0.95 + Math.max(0.02, u) * h;
@@ -181,7 +186,15 @@ export function productBuild(kind: Product, seed: number, clip: THREE.Plane[]): 
       }
     }
     const gg = new THREE.BufferGeometry().setFromPoints(ghost);
-    const gm = new THREE.LineBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false, clippingPlanes: clip });
+    const gm = new THREE.LineBasicNodeMaterial({
+      color: '#5fd3b5',
+      transparent: true,
+      opacity: 0.7,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    if (clip.length) withClipPlanes(gm, clip, false);
     const ghostLines = new THREE.LineSegments(gg, gm);
     prod.add(ghostLines);
     let built = 0;
@@ -236,7 +249,8 @@ export function productBuild(kind: Product, seed: number, clip: THREE.Plane[]): 
     prod.add(m);
   }
   // the fresh weld bead (glows while hot) along the newest seam
-  const beadMat = new THREE.MeshStandardMaterial({ color: '#7a4a2a', emissive: '#ff8a3a', emissiveIntensity: 2.2, roughness: 0.6, clippingPlanes: clip });
+  const beadMat = new CampusStandardNodeMaterial({ color: '#7a4a2a', emissive: '#ff8a3a', emissiveIntensity: 2.2, roughness: 0.6 });
+  if (clip.length) withClipPlanes(beadMat, clip, false);
   const bead = new THREE.Mesh(new THREE.TorusGeometry(R + 0.02, 0.06, 4, 24, 2 * A).rotateX(Math.PI / 2).rotateY(A - Math.PI / 2), beadMat);
   bead.position.z = -R + 0.32;
   prod.add(bead);

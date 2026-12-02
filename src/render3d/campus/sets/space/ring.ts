@@ -9,14 +9,16 @@
  * ring's growing end, the next rack printed out of its blueprint by a walking builder while drones
  * fly panels in. Mood 0..2 sets the light: restless violet → busy teal and gold → calm teal.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { col, Kit, rng, type Paint } from '../../../kit';
 import type { Piece } from '../../../pieces';
 import type { Act3SetOpts } from '../../act3sets';
+import { CampusStandardNodeMaterial } from '../../../atmosphere';
+import { withClipPlanes } from '../../../tsl/clip';
 import { pipe } from '../mega/common';
 import {
   Anim, blueprint, drone, flicker, glassMat, halo, lit, LocalPlane, paint, plate, radiatorMat, RobotArm, S, Sparks, span, spaceTime,
-  spacewalker, stripMat, timed, TAU, tug, V, warnLamp, type BlueShape,
+  spacewalker, stripMat, timed, TAU, tug, V, warnLamp, type BlueShape, type ClipPlanes,
 } from './common';
 
 /** The deck's section: top and bottom, depth either side of its line. */
@@ -78,13 +80,13 @@ const LED_C = 8, LED_R = 24;
  */
 class Leds {
   readonly tex: THREE.DataTexture;
-  readonly mat: THREE.MeshStandardMaterial;
+  readonly mat: CampusStandardNodeMaterial;
   private data: Uint8Array;
   private on: Uint8Array;
   private acc = 0;
   private r: () => number;
   private cols: THREE.Color[];
-  constructor(readonly n: number, private mood: number, private density: number, seed: number, clip?: THREE.Plane[]) {
+  constructor(readonly n: number, private mood: number, private density: number, seed: number, clip?: ClipPlanes) {
     this.r = rng(seed);
     const W = n * LED_C * 2, H = LED_R * 2 + 2;
     this.data = new Uint8Array(W * H * 4);
@@ -96,8 +98,8 @@ class Leds {
     this.tex.colorSpace = THREE.SRGBColorSpace;
     for (let i = 0; i < this.on.length; i++) this.roll(i);
     this.tex.needsUpdate = true;
-    this.mat = new THREE.MeshStandardMaterial({ color: '#191621', emissive: '#ffffff', emissiveMap: this.tex, emissiveIntensity: 2.0, roughness: 0.45, metalness: 0.1 });
-    if (clip) { this.mat.clippingPlanes = clip; this.mat.clipShadows = true; }
+    this.mat = new CampusStandardNodeMaterial({ color: '#191621', emissive: '#ffffff', emissiveMap: this.tex, emissiveIntensity: 2.0, roughness: 0.45, metalness: 0.1 });
+    if (clip && clip.length) withClipPlanes(this.mat, clip, true);
   }
   private roll(i: number, out = false) {
     const lit = !out && this.r() < 0.28 + this.density * 0.2;
@@ -542,7 +544,7 @@ export function ringHub(o: Act3SetOpts): Piece {
     }
   }
   // what became of Bit, round the chamber
-  let lock: THREE.MeshStandardMaterial | null = null;
+  let lock: CampusStandardNodeMaterial | null = null;
   const lockLamps: ((on: number) => void)[] = [];
   let stars: ReturnType<typeof halo> | null = null;
   let starSizes: Float32Array | null = null;
@@ -583,7 +585,7 @@ export function ringHub(o: Act3SetOpts): Piece {
     g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(lines), new THREE.LineBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false })));
     stars = halo(pts, pts.map(() => 2.2), '#a3f0d6', 1);
     g.add(stars.obj);
-    starSizes = (stars.obj.geometry.attributes.size as THREE.BufferAttribute).array as Float32Array;
+    starSizes = stars.sizeAttr.array as Float32Array;
   }
   // the deck's light strip and its plate
   const s = strip(g, -W / 2, W / 2, z, fate === 'leash' ? '#ff4a3a' : M.seam, mood);
@@ -611,7 +613,7 @@ export function ringHub(o: Act3SetOpts): Piece {
     }
     if (stars && starSizes) {
       for (let i = 0; i < starSizes.length; i++) starSizes[i] = 1.6 + 1.4 * Math.max(0, Math.sin(e.t * (0.8 + (i % 4) * 0.3) + i * 1.9));
-      (stars.obj.geometry.attributes.size as THREE.BufferAttribute).needsUpdate = true;
+      stars.sizeAttr.needsUpdate = true;
     }
     const a = e.t * 0.2;
     dr.obj.position.set(Math.cos(a) * 13, C.y - 3 + Math.sin(e.t * 0.5) * 2, z + 2 + Math.sin(a) * 9);
@@ -667,12 +669,12 @@ export function ringHead(o: Act3SetOpts): Piece {
   const xs = [-2.6, 0.8, 4.2];
   const th = 6.6;
   const T = towers(pk, xs, z, th, o.accent);
-  const pm = paint([cut.world]);
+  const pm = paint([cut.uniform]);
   pm.side = THREE.DoubleSide;
   g.add(pk.build(pm));
-  const leds = new Leds(xs.length, mood, 2, o.seed + 3, [cut.world]);
+  const leds = new Leds(xs.length, mood, 2, o.seed + 3, [cut.uniform]);
   g.add(new THREE.Mesh(mergeFaces(T.faces), leds.mat));
-  const capMat = new THREE.MeshBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const capMat = new THREE.MeshBasicMaterial({ color: '#5fd3b5', transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
   const caps = xs.map((x) => {
     const c = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 4.5).rotateX(-Math.PI / 2), capMat);
     c.position.set(x, 0, z + hd - 1.95 - 2.3);
@@ -686,7 +688,7 @@ export function ringHead(o: Act3SetOpts): Piece {
   const ghost = fins(fk2, k, XA, XB, z, 19, 17, 2.6, (i) => i >= 2, false);
   const ghostLines = outline(ghost, '#5fd3b5', 0.32);
   g.add(ghostLines);
-  const blue = blueprint(T.blue, '#5fd3b5', 0.85, [above.world]);
+  const blue = blueprint(T.blue, '#5fd3b5', 0.85, [above.uniform]);
   g.add(blue);
   g.add(k.build());
   const rad = radiatorMat(DECK.y0, DECK.y1, '#e0603c', 3.2, 0.55);
@@ -717,7 +719,7 @@ export function ringHead(o: Act3SetOpts): Piece {
   const sparks = new Sparks(34, '#fff4c8', '#ff8a3a', 0.34, 3.4, 0.6, o.seed + 8);
   g.add(sparks.obj);
   // stakes along the bare chords ahead
-  const stakes: THREE.MeshStandardMaterial[] = [];
+  const stakes: CampusStandardNodeMaterial[] = [];
   for (let i = 0; i < 4; i++) {
     const x = XB + 0.8 + i * 1.2;
     const m = lit('#5fd3b5', 0.3, '#156466');
@@ -792,7 +794,7 @@ export function ringHead(o: Act3SetOpts): Piece {
     const out = flicker(e.t, 9, storm);
     rad.u.uPulse.value = (0.8 + 0.2 * Math.sin(e.t * 0.5)) * (out ? 0.4 : 1);
     s.u.uBase.value = out ? 0.1 : 0.7;
-    (blue.material as THREE.LineBasicMaterial).opacity = 0.6 + 0.25 * Math.sin(e.t * 2.2);
+    (blue.material as THREE.LineBasicNodeMaterial).opacity = 0.6 + 0.25 * Math.sin(e.t * 2.2);
     (ghostLines.material as THREE.LineBasicMaterial).opacity = 0.22 + 0.12 * Math.sin(e.t * 2.2 + 1);
     eva.float(e.t);
     crack?.update(e.dt);

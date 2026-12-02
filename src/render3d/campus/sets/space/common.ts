@@ -5,11 +5,40 @@
  * sparks and soft glows, the glinting gold film, radiator root glow, blueprint lines and the yards'
  * flags. No air out here: no plumes, only light (engine glows, sparks, beacons, lit windows).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, NodeBuilder, UniformNode } from 'three/webgpu';
+import {
+  abs,
+  diffuseColor,
+  exp,
+  float,
+  Fn,
+  fract,
+  instancedBufferAttribute,
+  materialEmissive,
+  max,
+  mix,
+  modelViewMatrix,
+  positionGeometry,
+  positionWorld,
+  referenceAttribute,
+  select,
+  smoothstep,
+  uniform,
+  uv,
+  varying,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { col, Kit, rng, type Paint } from '../../../kit';
 import { plumeUniforms } from '../../../fx';
+import { CampusStandardNodeMaterial } from '../../../atmosphere';
+import { planeToVec4, withClipPlanes } from '../../../tsl/clip';
+import { createSpriteField, pointSizeToSpriteScale, type SpriteField } from '../../../tsl/sprites';
 import { Anim, V, TAU, clamp01, glowPoints, placard } from '../mega/common';
 import type { Env } from '../../../pieces';
+
+export type ClipPlanes = readonly UniformNode<'vec4'>[];
 
 export { Anim, V, TAU, clamp01, glowPoints, placard };
 export type { Env };
@@ -43,73 +72,92 @@ export const asProduct = (c: string | undefined): Product => (c === 'r' || c ===
 
 // ── materials ────────────────────────────────────────────────────────────────────────────────
 /** Matte vertex colours, its own instance (so it can take clipping planes). */
-export function paint(clip?: THREE.Plane[]) {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86, metalness: 0 });
-  if (clip) { m.clippingPlanes = clip; m.clipShadows = true; }
+export function paint(clip?: ClipPlanes): CampusStandardNodeMaterial {
+  const m = new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.86, metalness: 0 });
+  if (clip && clip.length) withClipPlanes(m, clip, true);
   return m;
 }
 /** A lit thing (windows, LEDs, a furnace): its own emissive, never touched by the sky. */
-export function lit(c: Paint, k = 1.4, day: Paint = '#2a2f3c') {
-  return new THREE.MeshStandardMaterial({ color: col(day), emissive: col(c), emissiveIntensity: k, roughness: 0.55 });
+export function lit(c: Paint, k = 1.4, day: Paint = '#2a2f3c'): CampusStandardNodeMaterial {
+  return new CampusStandardNodeMaterial({ color: col(day), emissive: col(c), emissiveIntensity: k, roughness: 0.55 });
 }
 /** Dark glass with a touch of sheen (cockpits, the hub's panes). */
-export const glassMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.25, metalness: 0.3 });
+export const glassMat = new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.25, metalness: 0.3 });
 
 /** The time every glint and pulse shader reads (pieces bump it each frame). */
-export const spaceTime = { value: 0 };
+export const spaceTime = uniform(0);
 
 /**
  * Thin-film collector material: vertex-coloured gold, a little sheen, and a bright glint that
  * sweeps across each panel (object space, so every panel or instance glints on its own).
  */
-export function filmMat(o: { clip?: THREE.Plane[]; transparent?: boolean; k?: number } = {}) {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.18, side: THREE.DoubleSide, transparent: !!o.transparent });
-  if (o.clip) { m.clippingPlanes = o.clip; m.clipShadows = true; }
-  const k = (o.k ?? 1.5).toFixed(2);
-  m.onBeforeCompile = (sh) => {
-    sh.uniforms.uT = spaceTime;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vGl;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vGl = position;
-        #ifdef USE_INSTANCING
-          vGl += instanceMatrix[3].xyz * 0.61;
-        #endif`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vGl; uniform float uT;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        {
-          float ph = vGl.x * 0.5 + vGl.y * 0.9 + vGl.z * 0.3 - uT * 3.1;
-          float b = mod(ph, 19.0);
-          float g = smoothstep(1.3, 0.0, abs(b - 9.5));
-          totalEmissiveRadiance += vec3(1.0, 0.92, 0.66) * g * ${k} * diffuseColor.rgb;
-        }`);
-  };
-  m.customProgramCacheKey = () => `film-${k}`;
+export function filmMat(o: { clip?: ClipPlanes; transparent?: boolean; k?: number } = {}): CampusStandardNodeMaterial {
+  const m = new CampusStandardNodeMaterial({
+    vertexColors: true,
+    roughness: 0.42,
+    metalness: 0.18,
+    side: THREE.DoubleSide,
+    transparent: !!o.transparent,
+  });
+  const k = o.k ?? 1.5;
+  const glintPos = varying(
+    Fn((builder: NodeBuilder) => {
+      const obj = builder.object as THREE.Object3D & {
+        isInstancedMesh?: boolean;
+        instanceMatrix?: THREE.InstancedBufferAttribute;
+      };
+      if (obj?.isInstancedMesh && obj.instanceMatrix) {
+        const instOffset = (referenceAttribute('instanceMatrix', 'mat4') as unknown as Node<'mat4'>)
+          .mul(vec4(0, 0, 0, 1))
+          .xyz;
+        return positionGeometry.add(instOffset.mul(0.61));
+      }
+      return positionGeometry;
+    })() as unknown as Node<'vec3'>,
+    'vGl',
+  );
+  m.emissiveNode = Fn(() => {
+    const ph = glintPos.x.mul(0.5).add(glintPos.y.mul(0.9)).add(glintPos.z.mul(0.3)).sub(spaceTime.mul(3.1));
+    // Euclidean mod(ph, 19.0) = fract(ph / 19.0) * 19.0 (WGSL-safe for negative ph).
+    const b = fract(ph.div(19.0)).mul(19.0);
+    // WGSL-safe smoothstep(1.3, 0.0, abs(b - 9.5)) === 1.0 - smoothstep(0.0, 1.3, abs(b - 9.5)).
+    const g = float(1.0).sub(smoothstep(0.0, 1.3, abs(b.sub(9.5))));
+    return materialEmissive.add(vec3(1.0, 0.92, 0.66).mul(g).mul(k).mul(diffuseColor.rgb));
+  })() as unknown as Node<'vec3'>;
+  if (o.clip && o.clip.length) withClipPlanes(m, o.clip, true);
   return m;
 }
 
 /**
  * Radiator panels: pale, vertex coloured, glowing a dull warm red near their roots (outside the
- * band y0..y1 the glow falls off over `fall`); `u.pulse` breathes it, `u.flick` is the storm.
+ * band y0..y1 the glow falls off over `fall`); `u.uPulse` breathes it.
  */
-export function radiatorMat(y0: number, y1: number, glow: Paint = '#e0603c', fall = 4.5, k = 0.9, axis: 'y' | 'absx' = 'y') {
-  const u = { uY0: { value: y0 }, uY1: { value: y1 }, uFall: { value: fall }, uGlow: { value: col(glow).clone().multiplyScalar(k) }, uPulse: { value: 1 } };
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0, side: THREE.DoubleSide });
-  m.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, u);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying float vRY;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvRY = ${axis === 'y' ? 'position.y' : 'abs(position.x)'};`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vRY; uniform float uY0; uniform float uY1; uniform float uFall; uniform vec3 uGlow; uniform float uPulse;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        {
-          float d = max(0.0, max(uY0 - vRY, vRY - uY1));
-          totalEmissiveRadiance += uGlow * uPulse * exp(-d / uFall);
-        }`);
+export function radiatorMat(
+  y0: number,
+  y1: number,
+  glow: Paint = '#e0603c',
+  fall = 4.5,
+  k = 0.9,
+  axis: 'y' | 'absx' = 'y',
+  clip?: ClipPlanes,
+) {
+  const u = {
+    uY0: uniform(y0),
+    uY1: uniform(y1),
+    uFall: uniform(Math.max(1e-4, fall)),
+    uGlow: uniform(col(glow).clone().multiplyScalar(k)),
+    uPulse: uniform(1),
   };
-  m.customProgramCacheKey = () => `radiator-glow-${axis}`;
+  const m = new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.78, metalness: 0, side: THREE.DoubleSide });
+  const vRY = varying(
+    axis === 'y' ? positionGeometry.y : abs(positionGeometry.x),
+    'vRY',
+  );
+  m.emissiveNode = Fn(() => {
+    const d = max(float(0.0), max(u.uY0.sub(vRY), vRY.sub(u.uY1)));
+    return materialEmissive.add(u.uGlow.mul(u.uPulse).mul(exp(d.negate().div(u.uFall))));
+  })() as unknown as Node<'vec3'>;
+  if (clip && clip.length) withClipPlanes(m, clip, true);
   return { mat: m, u };
 }
 
@@ -127,6 +175,7 @@ function dotTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 32, 32);
   dotTex = new THREE.CanvasTexture(c);
+  dotTex.userData.shared = true;
   return dotTex;
 }
 
@@ -135,7 +184,7 @@ function dotTexture() {
  * over a surface (`spawn` picks each one's birthplace). Additive, sized in world units.
  */
 export class Sparks {
-  readonly obj: THREE.Points;
+  readonly obj: THREE.Mesh;
   on = true;
   readonly at = new THREE.Vector3();
   readonly dir = new THREE.Vector3(0, 1, 0);
@@ -146,7 +195,10 @@ export class Sparks {
   private vel: Float32Array;
   private age: Float32Array;
   private life: Float32Array;
-  private extra: Float32Array;
+  private sizes: Float32Array;
+  private alphas: Float32Array;
+  private field: SpriteField;
+  private sizeAttr: THREE.InstancedBufferAttribute;
   private r: () => number;
   constructor(private n = 28, hot: Paint = '#fff2c0', cool: Paint = '#f08a46', private size = 0.32, private speed = 3.2, private lifeS = 0.7, seed = 1, private spread = 0.9) {
     this.r = rng(seed);
@@ -154,23 +206,42 @@ export class Sparks {
     this.vel = new Float32Array(n * 3);
     this.age = new Float32Array(n);
     this.life = new Float32Array(n);
-    this.extra = new Float32Array(n * 2);
+    this.sizes = new Float32Array(n);
+    this.alphas = new Float32Array(n);
     for (let i = 0; i < n; i++) { this.life[i] = lifeS * (0.4 + this.r() * 0.8); this.age[i] = this.r() * this.life[i]; }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
-    g.setAttribute('extra', new THREE.BufferAttribute(this.extra, 2));
-    const mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      uniforms: { map: { value: dotTexture() }, hot: { value: col(hot).clone() }, cool: { value: col(cool).clone() }, scale: plumeUniforms.scale },
-      vertexShader: `attribute vec2 extra; varying vec2 vE; uniform float scale;
-        void main(){ vE = extra; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = max(1.5, extra.x * scale / -mv.z); gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform sampler2D map; uniform vec3 hot; uniform vec3 cool; varying vec2 vE;
-        void main(){ float a = texture2D(map, gl_PointCoord).a * vE.y; vec3 c = mix(cool, hot, vE.y); gl_FragColor = vec4(c * a * 2.2, 1.0);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
+    const sizeAttr = new THREE.InstancedBufferAttribute(this.sizes, 1);
+    this.field = createSpriteField({
+      count: n,
+      positions: this.pos,
+      alphas: this.alphas,
+      sizeAttenuation: false,
+      map: dotTexture(),
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
     });
-    this.obj = new THREE.Points(g, mat);
+    this.field.geometry.setAttribute('aSparkSize', sizeAttr);
+    this.sizeAttr = sizeAttr;
+    // Match legacy `gl_PointSize = max(1.5, extra.x * scale / -mv.z)` for live sparks, 0 when dead.
+    const mvZ = modelViewMatrix
+      .mul(vec4(instancedBufferAttribute(this.field.posAttr) as unknown as Node<'vec3'>, 1.0))
+      .z.negate()
+      .max(1e-4);
+    const worldPx = (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>)
+      .mul(plumeUniforms.scale)
+      .div(mvZ);
+    const aliveAlphaV = instancedBufferAttribute(this.field.alphaAttr!) as unknown as Node<'float'>;
+    const px = select(aliveAlphaV.greaterThan(0.0), max(float(1.5), worldPx), float(0.0));
+    this.field.material.scaleNode = pointSizeToSpriteScale(px);
+    const hotU = uniform(col(hot).clone());
+    const coolU = uniform(col(cool).clone());
+    const alphaF = instancedBufferAttribute(this.field.alphaAttr!) as unknown as Node<'float'>;
+    const a = this.field.mapNode!.sample(uv()).a.mul(alphaF);
+    const c = mix(coolU.rgb, hotU.rgb, alphaF);
+    this.field.material.colorNode = c.mul(a).mul(2.2);
+    this.field.material.opacityNode = float(1.0);
+    this.field.material.needsUpdate = true;
+    this.obj = this.field.mesh;
     this.obj.frustumCulled = false;
     this.obj.renderOrder = 7;
   }
@@ -193,23 +264,28 @@ export class Sparks {
       this.age[i] += dt;
       if (this.age[i] >= this.life[i]) {
         if (this.on && this.r() < this.rate) this.born(i);
-        else { this.extra[i * 2 + 1] = 0; continue; }
+        else { this.sizes[i] = 0; this.alphas[i] = 0; continue; }
       }
       const t = this.age[i] / this.life[i];
       for (let j = 0; j < 3; j++) this.pos[i * 3 + j] += this.vel[i * 3 + j] * dt;
-      this.extra[i * 2] = this.size * (1 - t * 0.6);
-      this.extra[i * 2 + 1] = (1 - t) * (this.on || t < 1 ? 1 : 0);
+      this.sizes[i] = this.size * (1 - t * 0.6);
+      this.alphas[i] = (1 - t) * (this.on || t < 1 ? 1 : 0);
     }
-    (this.obj.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (this.obj.geometry.attributes.extra as THREE.BufferAttribute).needsUpdate = true;
+    this.field.posAttr.needsUpdate = true;
+    this.sizeAttr.needsUpdate = true;
+    this.field.alphaAttr!.needsUpdate = true;
   }
 }
 
 /** Soft additive glows at fixed points, whose strength can be set (engine bells, beacons, a furnace). */
 export function halo(pts: THREE.Vector3[], sizes: number[], c: Paint, opacity = 1) {
   const p = glowPoints(pts, sizes, c, opacity);
-  const u = (p.material as THREE.ShaderMaterial).uniforms;
-  return { obj: p, set: (k: number) => { u.opacity.value = opacity * k; }, color: u.color.value as THREE.Color };
+  return {
+    obj: p.obj,
+    set: (k: number) => { p.opacity.value = opacity * k; },
+    color: p.color.value,
+    sizeAttr: p.sizeAttr,
+  };
 }
 
 // ── the truss spine ──────────────────────────────────────────────────────────────────────────
@@ -506,7 +582,7 @@ export function drone(seed: number, eye: Paint = '#5fd3b5') {
 // ── blueprint lines (the cyan drawing a copy is printed out of) ──────────────────────────────
 /** Boxes as [cx, y0, cz, w, h, d] and cylinders as ['c', cx, y0, cz, r, h] (or along x: 'cx'). */
 export type BlueShape = [number, number, number, number, number, number] | ['c' | 'cx', number, number, number, number, number];
-export function blueprint(shapes: BlueShape[], c: Paint = '#5fd3b5', opacity = 0.85, clip?: THREE.Plane[]) {
+export function blueprint(shapes: BlueShape[], c: Paint = '#5fd3b5', opacity = 0.85, clip?: ClipPlanes) {
   const pts: number[] = [];
   const seg = (a: THREE.Vector3, b: THREE.Vector3) => pts.push(a.x, a.y, a.z, b.x, b.y, b.z);
   for (const sh of shapes) {
@@ -531,8 +607,15 @@ export function blueprint(shapes: BlueShape[], c: Paint = '#5fd3b5', opacity = 0
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const m = new THREE.LineBasicMaterial({ color: col(c), transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false });
-  if (clip) m.clippingPlanes = clip;
+  const m = new THREE.LineBasicNodeMaterial({
+    color: col(c),
+    transparent: true,
+    opacity,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+  });
+  if (clip && clip.length) withClipPlanes(m, clip, false);
   const ls = new THREE.LineSegments(g, m);
   ls.renderOrder = 6;
   return ls;
@@ -565,10 +648,15 @@ export const hexOf = (p: Paint) => `#${col(p).getHexString(THREE.SRGBColorSpace)
 /** Clipping plane helper: a plane in the piece's local space, re-expressed in world space each frame. */
 export class LocalPlane {
   readonly world = new THREE.Plane();
-  constructor(readonly local: THREE.Plane) { this.world.copy(local); }
+  readonly uniform: UniformNode<'vec4'>;
+  constructor(readonly local: THREE.Plane) {
+    this.world.copy(local);
+    this.uniform = uniform(planeToVec4(this.world));
+  }
   sync(owner: THREE.Object3D) {
     owner.updateWorldMatrix(true, false);
     this.world.copy(this.local).applyMatrix4(owner.matrixWorld);
+    planeToVec4(this.world, this.uniform.value);
   }
 }
 
@@ -615,26 +703,19 @@ export function timed(obj: THREE.Object3D, anim: Anim) {
 
 /**
  * A light strip whose brightness travels along WORLD x (a slow wave running down the ring), so it
- * flows on unbroken from one section into the next. `u.speed`, `u.k` (base), `u.amp` (the wave).
+ * flows on unbroken from one section into the next. `u.uSpeed`, `u.uBase`, `u.uAmp`.
  */
-export function stripMat(c: Paint, base = 0.6, amp = 2.4) {
-  const u = { uSpeed: { value: 6 }, uBase: { value: base }, uAmp: { value: amp } };
-  const m = new THREE.MeshStandardMaterial({ color: '#1c2a30', emissive: col(c), emissiveIntensity: 1, roughness: 0.5 });
-  m.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, u, { uT: spaceTime });
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying float vWX;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvWX = (modelMatrix * vec4(transformed, 1.0)).x;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vWX; uniform float uT; uniform float uSpeed; uniform float uBase; uniform float uAmp;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        {
-          float w = mod(vWX - uT * uSpeed, 64.0);
-          float q = (w - 32.0) / 5.0, p = exp(-q * q);
-          totalEmissiveRadiance *= uBase + uAmp * p;
-        }`);
-  };
-  m.customProgramCacheKey = () => 'strip-wave';
+export function stripMat(c: Paint, base = 0.6, amp = 2.4, clip?: ClipPlanes) {
+  const u = { uSpeed: uniform(6), uBase: uniform(base), uAmp: uniform(amp) };
+  const m = new CampusStandardNodeMaterial({ color: '#1c2a30', emissive: col(c), emissiveIntensity: 1, roughness: 0.5 });
+  m.emissiveNode = Fn(() => {
+    // Euclidean mod(vWX - uT * uSpeed, 64.0) = fract(...) * 64.0 (WGSL-safe for negative values).
+    const w = fract(positionWorld.x.sub(spaceTime.mul(u.uSpeed)).div(64.0)).mul(64.0);
+    const q = w.sub(32.0).div(5.0);
+    const p = exp(q.mul(q).negate());
+    return materialEmissive.mul(u.uBase.add(u.uAmp.mul(p)));
+  })() as unknown as Node<'vec3'>;
+  if (clip && clip.length) withClipPlanes(m, clip, true);
   return { mat: m, u };
 }
 

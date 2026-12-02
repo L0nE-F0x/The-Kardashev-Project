@@ -5,10 +5,25 @@
  * every D-T design shares (turbine hall, cooling cells, switchyard, control block, car park,
  * fence and lamps). Everything static goes through a Kit (bevelled, hand-painted, matte).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  abs,
+  dot,
+  float,
+  Fn,
+  instancedBufferAttribute,
+  max,
+  normalView,
+  positionViewDirection,
+  pow,
+  uniform,
+  uv,
+} from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { col, glowMat, Kit, lightPool, poolMat, rng, type BoxOpts, type Paint } from '../../../kit';
 import { plumeUniforms, sign } from '../../../fx';
+import { createSpriteField, pointSizeToSpriteScale } from '../../../tsl/sprites';
 import { frontRuns, type Env } from '../../../pieces';
 import { person } from '../../../models';
 import type { Act3SetOpts } from '../../act3sets';
@@ -69,21 +84,25 @@ export function plasmaMat(c: Paint, base = 1.6) {
  * Glowing gas (plasma): additive, brightest where you look along its surface (an optically thin
  * glow, like the pixel game's "brightest where we look along its rim"). `set(i)` drives it.
  */
-export interface Gas { mat: THREE.ShaderMaterial; set(i: number): void }
+export interface Gas { mat: THREE.MeshBasicNodeMaterial; set(i: number): void }
 export function plasmaGas(c: Paint, rim = 1.6, floor = 0.22): Gas {
-  const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-    uniforms: { uColor: { value: col(c).clone() }, uI: { value: 1 }, uRim: { value: rim }, uFloor: { value: floor } },
-    vertexShader: `varying vec3 vN; varying vec3 vV;
-      void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: `uniform vec3 uColor; uniform float uI; uniform float uRim; uniform float uFloor; varying vec3 vN; varying vec3 vV;
-      void main(){ float f = pow(max(1.0 - abs(dot(normalize(vN), normalize(vV))), 0.0), uRim); float a = uFloor + (1.0 - uFloor) * f;
-        gl_FragColor = vec4(uColor * a * uI, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
+  const uColor = uniform(col(c).clone());
+  const uI = uniform(1);
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
   });
-  return { mat, set(i: number) { mat.uniforms.uI.value = i; } };
+  mat.colorNode = Fn(() => {
+    const ndv = abs(dot(normalView.normalize(), positionViewDirection.normalize()));
+    const f = pow(max(float(1.0).sub(ndv), 1e-5), float(rim));
+    const a = float(floor).add(float(1.0 - floor).mul(f));
+    return uColor.mul(a).mul(uI);
+  })() as unknown as Node<'vec3'>;
+  mat.opacityNode = float(1.0);
+  return { mat, set(i: number) { uI.value = i; } };
 }
 /** A plain glowing line/core (unlit, can go over 1 so it blooms). */
 export function coreMat(c: Paint, k = 2) {
@@ -186,26 +205,49 @@ function softTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   softTex = new THREE.CanvasTexture(c);
+  softTex.userData.shared = true;
   return softTex;
 }
-export interface Halo { obj: THREE.Points; set(opacity: number): void }
+export interface Halo { obj: THREE.Mesh; set(opacity: number): void }
 export function halo(pts: THREE.Vector3[], sizes: number[], color: Paint, opacity = 1): Halo {
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap((p) => [p.x, p.y, p.z]), 3));
-  g.setAttribute('size', new THREE.Float32BufferAttribute(sizes, 1));
-  const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { map: { value: softTexture() }, color: { value: col(color).clone() }, opacity: { value: opacity }, scale: plumeUniforms.scale },
-    vertexShader: `attribute float size; uniform float scale; void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = size * scale / -mv.z; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: `uniform sampler2D map; uniform vec3 color; uniform float opacity; void main(){ float a = texture2D(map, gl_PointCoord).a; gl_FragColor = vec4(color * a * opacity, 1.0);
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>
-    }`,
+  const count = pts.length;
+  const alloc = Math.max(1, count);
+  const positions = new Float32Array(alloc * 3);
+  const sizeBuf = new Float32Array(alloc);
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = pts[i].x;
+    positions[i * 3 + 1] = pts[i].y;
+    positions[i * 3 + 2] = pts[i].z;
+    sizeBuf[i] = sizes[i] ?? 1;
+  }
+  const sizeAttr = new THREE.InstancedBufferAttribute(sizeBuf, 1);
+  const scaleNode = pointSizeToSpriteScale(
+    (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+  );
+  const field = createSpriteField({
+    count: alloc,
+    positions,
+    sizeAttenuation: true,
+    scaleNode,
+    map: softTexture(),
+    color: col(color),
+    opacity,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
   });
-  const p = new THREE.Points(g, mat);
-  p.frustumCulled = false;
-  p.renderOrder = 6;
-  return { obj: p, set(v: number) { mat.uniforms.opacity.value = v; } };
+  field.geometry.setAttribute('aHaloSize', sizeAttr);
+  field.geometry.instanceCount = count;
+  // Match legacy `vec4(color * a * opacity, 1.0)` so opacity > 1 never clamps in blending.
+  field.material.colorNode = field.colorUniform.rgb
+    .mul(field.mapNode!.sample(uv()).a)
+    .mul(field.opacityUniform);
+  field.material.opacityNode = float(1.0);
+  field.material.needsUpdate = true;
+  field.mesh.frustumCulled = false;
+  field.mesh.renderOrder = 6;
+  if (count === 0) field.mesh.visible = false;
+  return { obj: field.mesh, set(v: number) { field.opacityUniform.value = v; } };
 }
 
 /** A sign (fx) placed at (x, y, z), turned by ry. */
