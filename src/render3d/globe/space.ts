@@ -236,7 +236,7 @@ export class Sun {
         .mul(disc)
         .mul(30.0)
         .add(vec3(1.0, 0.86, 0.66).mul(glareVal.add(spikes.mul(0.6))).mul(this.glareK));
-      return c.mul(smoothstep(1.0, 0.7, r));
+      return c.mul(smoothstep(0.7, 1.0, r).oneMinus());
     })();
     glareMat.opacityNode = float(1.0);
 

@@ -103,8 +103,10 @@ export class SoftLineNodeMaterial extends THREE.Line2NodeMaterial {
       fog: false,
     });
 
-    // Override Line2NodeMaterial's default NoBlending so lines alpha-blend cleanly over clouds & atmosphere.
+    // Override Line2NodeMaterial's defaults (NoBlending + alphaToCoverage=true) so lines alpha-blend
+    // cleanly over clouds & atmosphere without 4× MSAA alphaToCoverage clipping soft glow halos.
     this.blending = THREE.NormalBlending;
+    this.alphaToCoverage = false;
     this.fog = false;
 
     this.hasDist = hasDist;
