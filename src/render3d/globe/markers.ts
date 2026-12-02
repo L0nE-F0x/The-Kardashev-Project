@@ -3,7 +3,30 @@
  * that carry freight, and the rings of light under them. The models are drawn after the clouds (they're the map,
  * not the planet) and keep some of their colour on the night side.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  abs,
+  Discard,
+  dot,
+  exp,
+  float,
+  Fn,
+  fract,
+  fwidth,
+  If,
+  instancedBufferAttribute,
+  length,
+  max,
+  mix,
+  positionGeometry,
+  smoothstep,
+  uniform,
+  varying,
+  vec2,
+  vec3,
+  vertexColor,
+} from 'three/tsl';
 import type { SiteDef } from '../../content/sites';
 import { Kit, rng } from '../kit';
 import { OVER_CLOUDS } from './soft';
@@ -24,10 +47,14 @@ export interface Marker {
  * depth, so the models still hide each other properly); a share of its colour glows, so a model on the night
  * side reads as a lit miniature rather than a grey lump.
  */
-export const modelMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, metalness: 0, transparent: true });
-modelMat.onBeforeCompile = (sh) => {
-  sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n\ttotalEmissiveRadiance += vColor.rgb * 0.16;');
-};
+export const modelMat = new THREE.MeshStandardNodeMaterial({
+  vertexColors: true,
+  roughness: 0.8,
+  metalness: 0,
+  transparent: true,
+  fog: false,
+});
+modelMat.emissiveNode = vertexColor().rgb.mul(0.16);
 modelMat.userData.shared = true;
 
 /** A model built with the kit, in the globe's paint, drawn over the clouds. */
@@ -144,6 +171,7 @@ export function planeMesh() {
 export class Halos {
   readonly mesh: THREE.InstancedMesh;
   private aux: THREE.InstancedBufferAttribute;
+  private uTime = uniform(0);
   private n = 0;
   private m = new THREE.Matrix4();
   private q = new THREE.Quaternion();
@@ -151,34 +179,51 @@ export class Halos {
   private c = new THREE.Color();
   private static readonly UP = new THREE.Vector3(0, 1, 0);
 
-  constructor(max = 200) {
+  constructor(maxCount = 200) {
     const g = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
-    this.aux = new THREE.InstancedBufferAttribute(new Float32Array(max * 2), 2);
+    this.aux = new THREE.InstancedBufferAttribute(new Float32Array(maxCount * 2), 2);
     this.aux.setUsage(THREE.DynamicDrawUsage);
     g.setAttribute('aux', this.aux);
-    const mat = new THREE.ShaderMaterial({
-      uniforms: { time: { value: 0 } },
-      vertexShader: `attribute vec2 aux; varying vec2 vP; varying vec3 vTint; varying vec2 vAux;
-        void main(){ vP = position.xz; vTint = instanceColor; vAux = aux;
-          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
-      fragmentShader: `uniform float time; varying vec2 vP; varying vec3 vTint; varying vec2 vAux;
-        void main(){
-          float r = length(vP), fw = max(fwidth(r), 1e-4);
-          if (r > 1.0) discard;
-          // a pool of light, a fine ring round the plinth
-          float pool = exp(-r * r * 5.0) * 0.42;
-          float ring = 1.0 - smoothstep(0.012, 0.012 + fw * 1.5, abs(r - 0.5));
-          // the ping: a ring swelling out to the edge and fading as it goes
-          float t = fract(time * (0.28 + vAux.x * 0.22) + vAux.y);
-          float ping = (1.0 - smoothstep(0.014, 0.014 + fw * 1.5, abs(r - mix(0.5, 0.96, t)))) * (1.0 - t) * (1.0 - t) * vAux.x;
-          float light = pool * (0.5 + vAux.x * 0.5) + ring * (0.3 + vAux.x * 0.5) + ping * 0.9;
-          // light added over a faint shade (it has to read on sunlit desert and on the night side alike)
-          gl_FragColor = vec4(vTint * light * 1.1, exp(-r * r * 3.0) * 0.34);
-        }`,
-      transparent: true, depthWrite: false,
-      blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+
+    const vP = varying(vec2(positionGeometry.x, positionGeometry.z), 'vHaloP');
+    const vAux = varying(instancedBufferAttribute(this.aux) as unknown as Node<'vec2'>, 'vHaloAux');
+
+    const mat = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+      fog: false,
+      toneMapped: false,
     });
-    this.mesh = new THREE.InstancedMesh(g, mat, max);
+    mat.colorNode = Fn(() => {
+      const r = length(vP).toVar();
+      const fw = max(fwidth(r), 1e-4).toVar();
+      If(r.greaterThan(1.0), () => {
+        Discard();
+      });
+      // a pool of light, a fine ring round the plinth
+      const pool = exp(r.mul(r).mul(-5.0)).mul(0.42);
+      const ring = smoothstep(0.012, float(0.012).add(fw.mul(1.5)), abs(r.sub(0.5))).oneMinus();
+      // the ping: a ring swelling out to the edge and fading as it goes
+      const t = fract(this.uTime.mul(float(0.28).add(vAux.x.mul(0.22))).add(vAux.y));
+      const oneMinusT = t.oneMinus();
+      const ping = smoothstep(0.014, float(0.014).add(fw.mul(1.5)), abs(r.sub(mix(0.5, 0.96, t))))
+        .oneMinus()
+        .mul(oneMinusT)
+        .mul(oneMinusT)
+        .mul(vAux.x);
+      const light = pool
+        .mul(float(0.5).add(vAux.x.mul(0.5)))
+        .add(ring.mul(float(0.3).add(vAux.x.mul(0.5))))
+        .add(ping.mul(0.9));
+      // NodeMaterial multiplies colorNode by instanceColor automatically when mesh.instanceColor is present
+      return vec3(light.mul(1.1));
+    })();
+    mat.opacityNode = exp(dot(vP, vP).mul(-3.0)).mul(0.34);
+
+    this.mesh = new THREE.InstancedMesh(g, mat, maxCount);
     this.mesh.count = 0;
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = OVER_CLOUDS + 1;
@@ -187,7 +232,7 @@ export class Halos {
 
   begin(time: number) {
     this.n = 0;
-    (this.mesh.material as THREE.ShaderMaterial).uniforms.time.value = time;
+    this.uTime.value = time;
   }
 
   /** `p` on the surface with normal `n`; `size` = the halo's radius in world units; `beat` 0 (still) .. 1 (calling out). */

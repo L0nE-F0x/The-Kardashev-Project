@@ -4,8 +4,9 @@
  * links with power running along them, the orbital test satellite on its track, the space-solar
  * demonstrator's beam, and the launch site's rocket climbing away after the first liftoff.
  */
-import * as THREE from 'three';
-import type { Line2 } from 'three/examples/jsm/lines/Line2.js';
+import * as THREE from 'three/webgpu';
+import { clamp, dot, float, Fn, mix, normalize, normalWorld, positionWorld, smoothstep, texture, uniform, uv, vec3 } from 'three/tsl';
+import type { Line2 } from 'three/addons/lines/webgpu/Line2.js';
 import { lineNodes, OVER_CLOUDS, softLine, type LineLook } from './soft';
 import type { GameState } from '../../sim/types';
 import { siteDef } from '../../content/sites';
@@ -20,7 +21,7 @@ import { PALETTE } from '../../render/palette';
 const RAD = Math.PI / 180;
 
 /** Where the Sun stands (a unit vector; the globe sets it each frame): what lies on the ground goes dark with the land under it. */
-export const groundSun = { value: new THREE.Vector3(1, 0, 0) };
+export const groundSun = uniform(new THREE.Vector3(1, 0, 0));
 
 /**
  * Paint for what lies on the ground (megaproject patches): lit as the Earth's own shader lights the land under it
@@ -28,30 +29,33 @@ export const groundSun = { value: new THREE.Vector3(1, 0, 0) };
  * by the scene's lights instead (they are there for the markers), a patch on the night side shone like a lit disc
  * and one near the terminator sat darker than its ground.
  */
-function groundPaint<T extends THREE.Material>(m: T): T {
-  m.onBeforeCompile = (sh) => {
-    sh.uniforms.groundSun = groundSun;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vGroundP;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\n\tvGroundP = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform vec3 groundSun; varying vec3 vGroundP;')
-      .replace('#include <opaque_fragment>', `{
-		float gdn = dot( normalize( vGroundP ), groundSun );
-		float gday = smoothstep( -0.07, 0.26, gdn ) * ( 0.8 + 0.2 * clamp( gdn, 0.0, 1.0 ) );
-		vec3 gsun = mix( vec3( 1.0, 0.47, 0.21 ), vec3( 1.0, 0.97, 0.92 ), smoothstep( -0.06, 0.24, gdn ) );
-		float gshape = 0.76 + 0.32 * clamp( dot( inverseTransformDirection( normal, viewMatrix ), groundSun ) * 0.5 + 0.5, 0.0, 1.0 );
-		outgoingLight = diffuseColor.rgb * ( gday * gshape * gsun * 1.3 + vec3( 0.07, 0.10, 0.19 ) * smoothstep( -0.2, 0.3, gdn ) + vec3( 0.034, 0.049, 0.109 ) );
-	}
-	#include <opaque_fragment>`);
-  };
+function groundPaint(opts: { vertexColors?: boolean; map?: THREE.DataTexture }): THREE.MeshBasicNodeMaterial {
+  const m = new THREE.MeshBasicNodeMaterial({
+    vertexColors: !!opts.vertexColors,
+    fog: false,
+  });
+  const mapNode = opts.map ? texture(opts.map) : null;
+  m.colorNode = Fn(() => {
+    const base = mapNode ? mapNode.sample(uv()).rgb : vec3(1.0);
+    const gdn = dot(normalize(positionWorld), groundSun);
+    const gday = smoothstep(-0.07, 0.26, gdn).mul(float(0.8).add(clamp(gdn, 0.0, 1.0).mul(0.2)));
+    const gsun = mix(vec3(1.0, 0.47, 0.21), vec3(1.0, 0.97, 0.92), smoothstep(-0.06, 0.24, gdn));
+    const gshape = float(0.76).add(clamp(dot(normalize(normalWorld), groundSun).mul(0.5).add(0.5), 0.0, 1.0).mul(0.32));
+    const light = gday
+      .mul(gshape)
+      .mul(gsun)
+      .mul(1.3)
+      .add(vec3(0.07, 0.10, 0.19).mul(smoothstep(-0.2, 0.3, gdn)))
+      .add(vec3(0.034, 0.049, 0.109));
+    return base.mul(light);
+  })();
   return m;
 }
 
 /** The pad's smoke where the rocket's fire lights it. */
 const FIRE_LIT = new THREE.Color(1.0, 0.62, 0.3);
 
-const mat = groundPaint(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, metalness: 0 }));
+const mat = groundPaint({ vertexColors: true });
 mat.userData.shared = true;
 
 /** A local frame on the globe at a point: x east, y up (out of the ground), z south. */
@@ -145,7 +149,7 @@ function megaPatch(v: MegaView, seed: number, isLand?: LandTest): { obj: THREE.G
   if (kind === 'solar') {
     // rows of dark panels in blocks, with sandy tracks between them (a textured disc: see solarTexture)
     const t = solarTexture();
-    const disc = new THREE.Mesh(disk(radius, 48).translate(0, 0.006, 0), groundPaint(new THREE.MeshStandardMaterial({ map: t, roughness: 0.7, metalness: 0 })));
+    const disc = new THREE.Mesh(disk(radius, 48).translate(0, 0.006, 0), groundPaint({ map: t }));
     // the disc's uv spans its diameter: one block is 0.9 wide, a row 0.22 deep
     const geo = disc.geometry;
     const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
@@ -213,7 +217,7 @@ function fat(pts: THREE.Vector3[], color: string, width: number, o: Partial<Line
 export class CharterLayer {
   readonly group = new THREE.Group();
   private patches = new Map<string, { obj: THREE.Group; rotors: THREE.Object3D[]; key: string }>();
-  private hvdc = new Map<string, { lines: Line2[]; nodes: THREE.Points; key: string; pts: THREE.Vector3[] }>();
+  private hvdc = new Map<string, { lines: Line2[]; nodes: THREE.Mesh; key: string; pts: THREE.Vector3[] }>();
   private sat: THREE.Group | null = null;
   private track: Line2 | null = null;
   private beam: THREE.Group | null = null;

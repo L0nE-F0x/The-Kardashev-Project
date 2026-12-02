@@ -8,8 +8,10 @@
  * The frame is the old logo's 121×41 art pixels (x right, y down), so every layout that held the pixel logo holds
  * this one: the letters start 8 units in from the left, as before.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { clamp, Fn, mix, positionGeometry, smoothstep, varying, vec3 } from 'three/tsl';
 import { PALETTE } from '../../src/render/palette';
+import { probeGpuInfo } from '../../src/render3d/quality';
 import glyphData from './glyphs.json';
 
 type Cmd = [string, ...number[]];
@@ -115,38 +117,29 @@ function word(cut: Cut, text: string, o: { cap: number; track?: number; gap?: nu
  * ramp, the walls behind take the depth colour (darker to the back).
  */
 function paint(o: { ramp: [number, string][]; soft?: number; y0: number; y1: number; wall: string; wallBack: string; bevel: number; depth: number; rough?: number }) {
-  const mat = new THREE.MeshStandardMaterial({ roughness: o.rough ?? 0.62, metalness: 0 });
+  const mat = new THREE.MeshStandardNodeMaterial({ roughness: o.rough ?? 0.62, metalness: 0 });
   const stops = o.ramp.map(([t, c]) => ({ t, c: new THREE.Color(c) }));
   const soft = Math.max(0.02, o.soft ?? 1);
-  // the ramp is written into the shader, so each ramp is its own program
-  mat.customProgramCacheKey = () => JSON.stringify([o.ramp, soft]);
-  mat.onBeforeCompile = (sh) => {
-    sh.uniforms.uY = { value: new THREE.Vector2(o.y0, o.y1) };
-    sh.uniforms.uWall = { value: new THREE.Color(o.wall) };
-    sh.uniforms.uWallBack = { value: new THREE.Color(o.wallBack) };
-    sh.uniforms.uZ = { value: new THREE.Vector2(o.bevel, o.depth) };
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vObj;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvObj = position;');
-    const ramp = stops
-      .slice(1)
-      .map((s, i) => {
-        // soft = 1: a smooth ramp from the stop below; soft → 0: a band that starts halfway between the two
-        const mid = (stops[i].t + s.t) / 2;
-        const half = ((s.t - stops[i].t) / 2) * soft;
-        return `c = mix(c, vec3(${s.c.r.toFixed(4)}, ${s.c.g.toFixed(4)}, ${s.c.b.toFixed(4)}), smoothstep(${(mid - half).toFixed(4)}, ${(mid + half).toFixed(4)}, t));`;
-      })
-      .join('\n');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vObj;\nuniform vec2 uY;\nuniform vec2 uZ;\nuniform vec3 uWall;\nuniform vec3 uWallBack;')
-      .replace(
-        '#include <color_fragment>',
-        `float t = clamp((vObj.y - uY.x) / (uY.y - uY.x), 0.0, 1.0);
-         vec3 c = vec3(${stops[0].c.r.toFixed(4)}, ${stops[0].c.g.toFixed(4)}, ${stops[0].c.b.toFixed(4)});
-         ${ramp}
-         float wall = smoothstep(uZ.x * 0.96, uZ.x * 1.12, -vObj.z);
-         vec3 w = mix(uWall, uWallBack, smoothstep(uZ.x, uZ.y, -vObj.z));
-         diffuseColor.rgb = mix(c, w, wall);`,
-      );
-  };
+  const wallCol = new THREE.Color(o.wall);
+  const wallBackCol = new THREE.Color(o.wallBack);
+  const vObj = varying(positionGeometry, 'vLogoObj');
+  const ySpan = Math.max(1e-5, o.y1 - o.y0);
+
+  mat.colorNode = Fn(() => {
+    const t = clamp(vObj.y.sub(o.y0).div(ySpan), 0.0, 1.0);
+    const c = vec3(stops[0].c.r, stops[0].c.g, stops[0].c.b).toVar();
+    for (let i = 1; i < stops.length; i++) {
+      // soft = 1: a smooth ramp from the stop below; soft → 0: a band that starts halfway between the two
+      const mid = (stops[i - 1].t + stops[i].t) / 2;
+      const half = ((stops[i].t - stops[i - 1].t) / 2) * soft;
+      const sc = stops[i].c;
+      c.assign(mix(c, vec3(sc.r, sc.g, sc.b), smoothstep(mid - half, mid + half, t)));
+    }
+    const negZ = vObj.z.negate();
+    const wall = smoothstep(o.bevel * 0.96, o.bevel * 1.12, negZ);
+    const w = mix(vec3(wallCol.r, wallCol.g, wallCol.b), vec3(wallBackCol.r, wallBackCol.g, wallBackCol.b), smoothstep(o.bevel, o.depth, negZ));
+    return mix(c, w, wall);
+  })();
   return mat;
 }
 
@@ -203,8 +196,8 @@ export async function renderLogo(opts: LogoOptions = {}): Promise<string> {
     const n = Math.floor((end - left) / L.dotPitch) + 1;
     const geo = new THREE.SphereGeometry(L.dotR, 20, 12);
     geo.scale(1, 1, 0.7);
-    const on = new THREE.MeshStandardMaterial({ color: PALETTE.cyn5, roughness: 0.5, emissive: PALETTE.cyn3, emissiveIntensity: 0.35 });
-    const off = new THREE.MeshStandardMaterial({ color: PALETTE.ink7, roughness: 0.7 });
+    const on = new THREE.MeshStandardNodeMaterial({ color: PALETTE.cyn5, roughness: 0.5, emissive: PALETTE.cyn3, emissiveIntensity: 0.35 });
+    const off = new THREE.MeshStandardNodeMaterial({ color: PALETTE.ink7, roughness: 0.7 });
     for (let i = 0; i < n; i++) {
       const m = new THREE.Mesh(geo, i < Math.round(n * L.dotFill) ? on : off);
       m.position.set(left + L.dotR + i * L.dotPitch, y, -L.dotR * 0.5);
@@ -213,7 +206,10 @@ export async function renderLogo(opts: LogoOptions = {}): Promise<string> {
   }
 
   // ── the sun
-  const sun = new THREE.Mesh(new THREE.SphereGeometry(L.sunR, 48, 32), new THREE.MeshStandardMaterial({ color: PALETTE.yel0, roughness: 0.5, emissive: PALETTE.yel0, emissiveIntensity: 0.62 }));
+  const sun = new THREE.Mesh(
+    new THREE.SphereGeometry(L.sunR, 48, 32),
+    new THREE.MeshStandardNodeMaterial({ color: PALETTE.yel0, roughness: 0.5, emissive: PALETTE.yel0, emissiveIntensity: 0.62 }),
+  );
   sun.position.set(L.sunX, Y(L.sunY), -L.sunR);
   scene.add(sun);
 
@@ -226,29 +222,38 @@ export async function renderLogo(opts: LogoOptions = {}): Promise<string> {
   low.position.set(0.2, -0.8, 0.6);
   scene.add(key, rim, low, new THREE.HemisphereLight('#fff6ea', '#5a3f88', L.fill));
 
+  const gpuProbe = await probeGpuInfo();
+  const renderer = new THREE.WebGPURenderer({ antialias: true, alpha: true, forceWebGL: gpuProbe.preferForceWebGL });
+  renderer.setPixelRatio(1);
+  renderer.setSize(W * ss, H * ss, false);
+  renderer.setClearColor(0x000000, 0);
+  renderer.toneMapping = THREE.NoToneMapping;
+  await renderer.init();
+
   // ── camera: square on, with the depth sheared right and down (a cabinet projection), so baselines stay level
   const cam = new THREE.OrthographicCamera(-FRAME_W / 2, FRAME_W / 2, FRAME_H / 2, -FRAME_H / 2, -200, 200);
+  // Match renderer's coordinate system before shearing so renderer.render() does not reset projectionMatrix
+  cam.coordinateSystem = renderer.coordinateSystem;
   cam.position.set(FRAME_W / 2, FRAME_H / 2, 0);
   cam.updateMatrixWorld();
   cam.updateProjectionMatrix();
   cam.projectionMatrix.multiply(new THREE.Matrix4().set(1, 0, -L.shearX, 0, 0, 1, L.shearY, 0, 0, 0, 1, 0, 0, 0, 0, 1));
   cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
 
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
-  renderer.setPixelRatio(1);
-  renderer.setSize(W * ss, H * ss, false);
-  renderer.setClearColor(0x000000, 0);
-  renderer.toneMapping = THREE.NoToneMapping;
-  // twice: on a renderer's first frame, materials that share one program with an earlier material draw nothing
+  // twice: ensure pipelines and resources are fully rendered before reading the canvas
   renderer.render(scene, cam);
   renderer.render(scene, cam);
 
   // ── down to size (box filter), then the shadow and the sun's glow underneath
+  // Read via toDataURL so both WebGPU (where direct 2D drawImage on a WebGPU canvas can read blank) and WebGL2 match
+  const snap = new Image();
+  snap.src = renderer.domElement.toDataURL('image/png');
+  await snap.decode();
   const big2d = document.createElement('canvas');
   big2d.width = W * ss;
   big2d.height = H * ss;
   const bctx = big2d.getContext('2d', { willReadFrequently: true })!;
-  bctx.drawImage(renderer.domElement, 0, 0);
+  bctx.drawImage(snap, 0, 0);
   const art = boxDown(bctx.getImageData(0, 0, W * ss, H * ss), ss);
   const artCanvas = document.createElement('canvas');
   artCanvas.width = W;
@@ -287,7 +292,6 @@ export async function renderLogo(opts: LogoOptions = {}): Promise<string> {
   ctx.drawImage(artCanvas, 0, 0);
 
   renderer.dispose();
-  renderer.forceContextLoss();
   return out.toDataURL('image/png');
 }
 

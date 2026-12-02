@@ -1,17 +1,27 @@
 /**
  * The website hero's Earth: the game's own globe (render3d/globe/earth.ts — land, relief, sea, city lights,
  * clouds, the atmosphere) with the sun where it really is right now. Loaded once the page is idle (three.js comes
- * in its own chunk). Returns false without WebGL (the page shows a still instead).
+ * in its own chunk). Returns false without WebGPU/WebGL (the page shows a still instead).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { atmosphereMaterial, cloudMaterial, dir, earthMaterial, earthTextures, R } from '../render3d/globe/earth';
+import { probeGpuInfo } from '../render3d/quality';
 import type { MapLod } from '../world/mapData';
 import { subsolar } from '../world/sun';
 
-export function spinGlobe3d(canvas: HTMLCanvasElement, lod: MapLod, still: boolean, view: { lon: number }): boolean {
-  let renderer: THREE.WebGLRenderer;
+export async function spinGlobe3d(canvas: HTMLCanvasElement, lod: MapLod, still: boolean, view: { lon: number }): Promise<boolean> {
+  let renderer: THREE.WebGPURenderer;
   try {
-    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'low-power' });
+    const probe = await probeGpuInfo();
+    renderer = new THREE.WebGPURenderer({
+      canvas,
+      antialias: true,
+      alpha: true,
+      // Omit powerPreference so WebGPU picks the browser's compositor-matched adapter (forcing 'low-power'
+      // on dual-GPU systems can cause cross-GPU Vulkan swapchain allocation failures / device loss).
+      forceWebGL: probe.preferForceWebGL,
+    });
+    await renderer.init();
   } catch {
     return false;
   }
@@ -29,7 +39,7 @@ export function spinGlobe3d(canvas: HTMLCanvasElement, lod: MapLod, still: boole
   const shell = new THREE.Mesh(new THREE.SphereGeometry(R * 1.1, 96, 48), atmo);
   shell.renderOrder = 3;
   scene.add(earth, clouds, shell);
-  cloudMat.uniforms.opacity.value = 0.85;
+  cloudMat.u.opacity.value = 0.85;
 
   const camera = new THREE.PerspectiveCamera(30, 1, 10, 2000);
   // the planet fills ~80% of the square (as .globe-shade's disc), its atmosphere just inside the edge
@@ -52,12 +62,12 @@ export function spinGlobe3d(canvas: HTMLCanvasElement, lod: MapLod, still: boole
   const draw = () => {
     const ss = subsolar(new Date());
     const sunDir = dir(ss.lon, ss.lat);
-    earthMat.uniforms.sunDir.value.copy(sunDir);
-    cloudMat.uniforms.sunDir.value.copy(sunDir);
-    atmo.uniforms.sunDir.value.copy(sunDir);
+    earthMat.u.sunDir.value.copy(sunDir);
+    cloudMat.u.sunDir.value.copy(sunDir);
+    atmo.u.sunDir.value.copy(sunDir);
     const shift = (time * 0.0016) % 1;
-    earthMat.uniforms.cloudShift.value = shift;
-    cloudMat.uniforms.cloudShift.value = shift;
+    earthMat.u.cloudShift.value = shift;
+    cloudMat.u.cloudShift.value = shift;
     camera.position.copy(dir(view.lon, lat)).multiplyScalar(DIST);
     camera.up.set(0, 1, 0);
     camera.lookAt(0, 0, 0);

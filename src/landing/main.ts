@@ -264,7 +264,7 @@ const REEL: [number, string, string][] = [
       await new Promise<void>((done) => ('requestIdleCallback' in window ? window.requestIdleCallback(() => done(), { timeout: 1200 }) : setTimeout(done, 300)));
       const { spinGlobe3d } = await import('./globe3d');
       // the coarser map is plenty at this size and bakes in half the time
-      if (!spinGlobe3d(canvas, lods[0], reducedMotion, view)) return still();
+      if (!(await spinGlobe3d(canvas, lods[0], reducedMotion, view))) return still();
       const done = () => shade?.remove();
       canvas.addEventListener('transitionend', done, { once: true });
       setTimeout(done, 2400);

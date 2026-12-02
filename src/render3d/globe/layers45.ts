@@ -4,17 +4,17 @@
  * shining gold, the AIs' banners over the provinces they run, province tints (an AI's colour in
  * Act IV; garden green or forge grey in Act V), beam fields, and the waste-heat haze.
  */
-import * as THREE from 'three';
-import type { Line2 } from 'three/examples/jsm/lines/Line2.js';
-import type { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { lineNodes, OVER_CLOUDS, softLine, type LineLook } from './soft';
+import * as THREE from 'three/webgpu';
+import { dot, exp, float, Fn, positionGeometry, uniform, varying, vec3 } from 'three/tsl';
+import type { Line2 } from 'three/addons/lines/webgpu/Line2.js';
+import { lineNodes, OVER_CLOUDS, softLine, type LineLook, type SoftLineNodeMaterial } from './soft';
 import type { GameState } from '../../sim/types';
 import { planetMapView } from '../../sim/planetView';
 import { earthView } from '../../sim/systemView';
 import { siteDef } from '../../content/sites';
 import { CODE_BY_REGION } from '../../content/mapcodes';
 import { PALETTE } from '../../render/palette';
-import { dir, R } from './earth';
+import { dir, R, type EarthMaterial } from './earth';
 import { dropLine, globePath, POWER_PULSE } from './layers2';
 import { model } from './markers';
 import { Kit, rng } from '../kit';
@@ -29,13 +29,27 @@ function glowGeo() {
   if (!glowDisc) { glowDisc = new THREE.CircleGeometry(1, 24); glowDisc.userData.shared = true; }
   return glowDisc;
 }
-function glowMaterial(colour: string) {
-  return new THREE.ShaderMaterial({
-    uniforms: { tint: { value: new THREE.Color(colour) }, k: { value: 1 } },
-    vertexShader: 'varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform vec3 tint; uniform float k; varying vec2 vP; void main(){ float r = dot(vP, vP); gl_FragColor = vec4(tint * (exp(-r * 4.5) * 1.1 + exp(-r * 40.0) * 2.2) * (1.0 - r) * k, 1.0); }',
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+type GlowMaterial = THREE.MeshBasicNodeMaterial & { readonly uK: { value: number } };
+
+function glowMaterial(colour: string): GlowMaterial {
+  const c = new THREE.Color(colour);
+  const tint = vec3(c.r, c.g, c.b);
+  const uK = uniform(1);
+  const vP = varying(positionGeometry.xy, 'vGlowP');
+  const m = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+    toneMapped: false,
   });
+  m.colorNode = Fn(() => {
+    const r = dot(vP, vP);
+    const falloff = exp(r.mul(-4.5)).mul(1.1).add(exp(r.mul(-40.0)).mul(2.2)).mul(float(1.0).sub(r));
+    return tint.mul(falloff).mul(uK);
+  })();
+  m.opacityNode = float(1.0);
+  return Object.assign(m, { uK }) as GlowMaterial;
 }
 
 /** A small upright thing on the globe at lon/lat (its local up = the surface normal). */
@@ -47,14 +61,14 @@ function placeAt(o: THREE.Object3D, lon: number, lat: number, lift = 0) {
 
 export class PlanetLayer {
   readonly group = new THREE.Group();
-  private links = new Map<string, { lines: Line2[]; nodes: THREE.Points; key: string; pts: THREE.Vector3[] }>();
+  private links = new Map<string, { lines: Line2[]; nodes: THREE.Mesh; key: string; pts: THREE.Vector3[] }>();
   private marks = new THREE.Group();
   private markKey = '';
   private glows: { mesh: THREE.Mesh; base: number }[] = [];
   private banners: THREE.Object3D[] = [];
   private time = 0;
 
-  constructor(private earthMat: THREE.ShaderMaterial) {
+  constructor(private earthMat: EarthMaterial) {
     this.group.add(this.marks);
   }
 
@@ -62,9 +76,9 @@ export class PlanetLayer {
     this.time += dt;
     const pv = planetMapView(s);
     const ev = earthView(s);
-    const tints = this.earthMat.uniforms.regionTint.value as THREE.Vector4[];
+    const tints = this.earthMat.u.regionTint;
     for (const t of tints) t.set(0, 0, 0, 0);
-    this.earthMat.uniforms.haze.value.w = 0;
+    this.earthMat.u.haze.value.w = 0;
     this.group.visible = pv.active || ev.active;
     if (!this.group.visible) return;
     // province tints: an AI's colour where one runs it (Act IV); garden ↔ forge (Act V)
@@ -81,8 +95,8 @@ export class PlanetLayer {
       const c = new THREE.Color(g >= 0 ? '#3f7b35' : '#8a7a6e');
       tints[code].set(c.r, c.g, c.b, Math.min(0.42, Math.abs(g) * 0.42));
     }
-    if (ev.active && ev.lineWm2 > 0) this.earthMat.uniforms.haze.value.w = Math.min(1, Math.max(0, ev.heatWm2 / ev.lineWm2 - 0.4));
-    else if (pv.showHeat) this.earthMat.uniforms.haze.value.w = Math.min(0.6, Math.max(...pv.provinces.map((p) => p.wasteHeat), 0) / 2);
+    if (ev.active && ev.lineWm2 > 0) this.earthMat.u.haze.value.w = Math.min(1, Math.max(0, ev.heatWm2 / ev.lineWm2 - 0.4));
+    else if (pv.showHeat) this.earthMat.u.haze.value.w = Math.min(0.6, Math.max(...pv.provinces.map((p) => p.wasteHeat), 0) / 2);
     // the supergrid
     const seen = new Set<string>();
     for (const l of pv.links) {
@@ -111,7 +125,7 @@ export class PlanetLayer {
     }
     for (const [id, o] of this.links) if (!seen.has(id)) { for (const x of o.lines) dropLine(this.group, x); dropLine(this.group, o.nodes); this.links.delete(id); }
     const blink = Math.sin(this.time * 6) > 0;
-    for (const o of this.links.values()) if (o.key.startsWith('down')) (o.lines[0].material as LineMaterial).opacity = blink ? 1 : 0.35;
+    for (const o of this.links.values()) if (o.key.startsWith('down')) (o.lines[0].material as SoftLineNodeMaterial).opacity = blink ? 1 : 0.35;
     // marks on the ground: fusion plants, air capture, rectennas, beam fields, the AIs' banners
     const mk = JSON.stringify([pv.fusion.map((f) => f.siteId + f.status), pv.dac.map((d) => d.siteId + d.status), pv.rectennas.map((r) => r.region + r.status), pv.provinces.map((p) => p.ai), ev.provinces.map((p) => Math.round(p.beamTW / 20))]);
     if (mk !== this.markKey) {
@@ -169,12 +183,12 @@ export class PlanetLayer {
       c.scale.setScalar(scale(c.position, 12));
     }
     // they shine on the night side (a faint gold by day)
-    const sun = this.earthMat.uniforms.sunDir.value as THREE.Vector3;
+    const sun = this.earthMat.u.sunDir.value;
     for (const g of this.glows) {
       const n = g.mesh.position.clone().normalize();
       const night = 1 - THREE.MathUtils.smoothstep(n.dot(sun), -0.12, 0.1);
       g.mesh.visible = facing(n) > 0.02;
-      (g.mesh.material as THREE.ShaderMaterial).uniforms.k.value = g.base * (0.25 + 0.75 * night) * (0.75 + Math.sin(this.time * 2 + g.mesh.position.x) * 0.2);
+      (g.mesh.material as GlowMaterial).uK.value = g.base * (0.25 + 0.75 * night) * (0.75 + Math.sin(this.time * 2 + g.mesh.position.x) * 0.2);
     }
     for (const b of this.banners) b.rotation.y = Math.sin(this.time * 1.5) * 0.15;
   }

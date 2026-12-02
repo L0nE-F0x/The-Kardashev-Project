@@ -15,7 +15,49 @@
  * day side the city lights, so `medium` and `low` look up no more than the old Earth did. The space views and
  * the website's hero borrow all of it.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node, TextureNode } from 'three/webgpu';
+import {
+  abs,
+  cameraPosition,
+  clamp,
+  cos,
+  cross,
+  dFdx,
+  dFdy,
+  Discard,
+  dot,
+  exp,
+  float,
+  floor,
+  Fn,
+  fract,
+  fwidth,
+  If,
+  int,
+  inversesqrt,
+  ivec2,
+  length,
+  log2,
+  max,
+  min,
+  mix,
+  modelWorldMatrixInverse,
+  normalize,
+  positionGeometry,
+  pow,
+  sin,
+  smoothstep,
+  texture,
+  textureSize,
+  uniform,
+  uniformArray,
+  uv,
+  varying,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import type { MapLod } from '../../world/mapData';
 import { BIOME } from '../../content/mapcodes';
 import { PALETTE, type ColorKey } from '../../render/palette';
@@ -39,10 +81,10 @@ export function lonLatOf(p: THREE.Vector3): { lon: number; lat: number } {
 
 const hex = (h: string): [number, number, number] => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 const P = (k: ColorKey) => hex(PALETTE[k]);
-/** A palette colour as a linear-light GLSL vec3 (the shaders work in linear light). */
-function lin(k: ColorKey | string) {
+/** A palette colour as a linear-light TSL vec3 (the shaders work in linear light). */
+function linVec3(k: ColorKey | string) {
   const c = new THREE.Color(k in PALETTE ? PALETTE[k as ColorKey] : k);
-  return `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`;
+  return vec3(c.r, c.g, c.b);
 }
 
 /**
@@ -377,389 +419,573 @@ export function earthTextures(lod: MapLod): EarthTextures {
 }
 
 // ── materials ────────────────────────────────────────────────────────────────────────────────
-/** Unit-sphere frame for a surface normal: east (towards higher longitude) and north. */
-const FRAME = `
-  vec3 eastOf(vec3 n){ vec3 e = vec3(n.z, 0.0, -n.x); float l = length(e); return l > 1e-5 ? e / l : vec3(1.0, 0.0, 0.0); }`;
+export interface EarthUniforms {
+  readonly sunDir: { value: THREE.Vector3 };
+  readonly cloudShift: { value: number };
+  readonly time: { value: number };
+  readonly hoverCode: { value: number };
+  readonly selCode: { value: number };
+  readonly nightLights: { value: number };
+  readonly cloudShadow: { value: number };
+  readonly tintOn: { value: number };
+  readonly regionTint: THREE.Vector4[];
+  readonly haze: { value: THREE.Vector4 };
+}
+
+export interface CloudUniforms {
+  readonly sunDir: { value: THREE.Vector3 };
+  readonly cloudShift: { value: number };
+  readonly opacity: { value: number };
+}
+
+export interface AtmosphereUniforms {
+  readonly sunDir: { value: THREE.Vector3 };
+}
+
+export type EarthMaterial = THREE.MeshBasicNodeMaterial & { readonly u: EarthUniforms };
+export type CloudMaterial = THREE.MeshBasicNodeMaterial & { readonly u: CloudUniforms };
+export type AtmosphereMaterial = THREE.MeshBasicNodeMaterial & { readonly u: AtmosphereUniforms };
+
+const AMBER = vec3(1.0, 0.56, 0.22);
+const WHITE = vec3(1.0, 0.88, 0.70);
+
+/** Unit-sphere frame for a surface normal: east (towards higher longitude). */
+function eastOf(n: Node<'vec3'>): Node<'vec3'> {
+  const e = vec3(n.z, 0.0, n.x.negate());
+  const l = length(e);
+  return l.greaterThan(1e-5).select(e.div(max(l, 1e-5)), vec3(1.0, 0.0, 0.0)) as unknown as Node<'vec3'>;
+}
+
+/** Cubic B-spline weights for 4-tap bicubic filtering. */
+function bsW(v: Node<'float'>): Node<'vec4'> {
+  const n = vec4(1.0, 2.0, 3.0, 4.0).sub(v);
+  const s = n.mul(n).mul(n);
+  const x = s.x;
+  const y = s.y.sub(s.x.mul(4.0));
+  const z = s.z.sub(s.y.mul(4.0)).add(s.x.mul(6.0));
+  return vec4(x, y, z, float(6.0).sub(x).sub(y).sub(z)).div(6.0) as unknown as Node<'vec4'>;
+}
 
 /**
  * Smooth (B-spline) sampling of a one-channel field in four bilinear taps: contours cut from it are smooth curves,
  * not the little squares a plain bilinear lookup gives when it's magnified.
  */
-const BICUBIC = `
-  vec4 bsW(float v){ vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v; vec4 s = n * n * n; float x = s.x, y = s.y - 4.0 * s.x, z = s.z - 4.0 * s.y + 6.0 * s.x;
-    return vec4(x, y, z, 6.0 - x - y - z) / 6.0; }
-  float bicubicR(sampler2D t, vec2 uv){
-    vec2 size = vec2(textureSize(t, 0)); vec2 gx = dFdx(uv), gy = dFdy(uv);
-    vec2 p = uv * size - 0.5; vec2 f = fract(p); p -= f;
-    vec4 xc = bsW(f.x), yc = bsW(f.y);
-    vec4 c = p.xxyy + vec2(-0.5, 1.5).xyxy;
-    vec4 s = vec4(xc.xz + xc.yw, yc.xz + yc.yw);
-    vec4 o = (c + vec4(xc.yw, yc.yw) / s) / size.xxyy;
-    float s0 = textureGrad(t, o.xz, gx, gy).r, s1 = textureGrad(t, o.yz, gx, gy).r, s2 = textureGrad(t, o.xw, gx, gy).r, s3 = textureGrad(t, o.yw, gx, gy).r;
-    float sx = s.x / (s.x + s.y), sy = s.z / (s.z + s.w);
-    return mix(mix(s3, s2, sx), mix(s1, s0, sx), sy);
-  }`;
-
-/**
- * The air, shared by the surface, the clouds and the halo so they agree where they meet: sunlight reddening as
- * the sun sinks, and the glow of the limb by height above the ground (in planet radii) and the sun's height there.
- */
-const AIR = `
-  vec3 sunTint(float dn){ return mix(vec3(1.0, 0.47, 0.21), vec3(1.0, 0.97, 0.92), smoothstep(-0.06, 0.24, dn)); }
-  vec3 airGlow(float dn){
-    return mix(vec3(0.72, 0.30, 0.13), vec3(0.30, 0.58, 1.0), smoothstep(-0.03, 0.24, dn)) * smoothstep(-0.2, 0.04, dn);
-  }
-  // fwd = cos of the angle between the line of sight and the sun
-  vec3 haloAt(float h, float dn, float fwd){
-    float thin = exp(-h / 0.007), wide = exp(-h / 0.04);
-    float dayK = smoothstep(-0.03, 0.24, dn), lit = smoothstep(-0.2, 0.04, dn);
-    // by day a bright thin line under a wide soft blue; where the sun is setting the low air burns orange and
-    // the high air goes violet
-    vec3 c = airGlow(dn) * thin * 0.85 + mix(vec3(0.20, 0.17, 0.40), vec3(0.26, 0.52, 1.0), dayK) * lit * wide * 0.25
-      + vec3(0.70, 0.86, 1.0) * thin * thin * dayK * 0.4;
-    // looking towards the sun the air lights up: the bright arc of a sunrise seen from orbit
-    c *= 1.0 + pow(max(fwd, 0.0), 6.0) * 2.4;
-    // the night's airglow: a whisper of green just above the limb
-    float g = (h - 0.012) / 0.009;
-    return c + vec3(0.0025, 0.0055, 0.006) * exp(-g * g) * (1.0 - lit);
-  }`;
-
-/**
- * The cloud over a point: the climate (static) thresholds the noise streaming through it (it slides east as
- * `cloudShift` runs 0 → 1: one turn of the globe). Returns the density (0.5 = the cloud's soft edge); `deep` =
- * how tall the cloud stands there.
- */
-const CLOUD = `
-  uniform sampler2D tClouds, tWeather; uniform float cloudShift;
-  float cloudAt(vec2 uv, out float deep){
-    vec4 w = texture2D(tWeather, uv);
-    deep = w.a;
-    float nz = texture2D(tClouds, uv + (w.gb - 0.5) * ${WEATHER_WARP.toFixed(3)} - vec2(cloudShift, 0.0)).r;
-    return (nz - mix(1.0, 0.12, w.r)) * 2.0 + 0.5;
-  }
-  // the same with the lookup's footprint given (inside a branch the GPU can't work it out)
-  float cloudAtG(vec2 uv, vec2 gx, vec2 gy, out float deep){
-    vec4 w = textureGrad(tWeather, uv, gx, gy);
-    deep = w.a;
-    float nz = textureGrad(tClouds, uv + (w.gb - 0.5) * ${WEATHER_WARP.toFixed(3)} - vec2(cloudShift, 0.0), gx, gy).r;
-    return (nz - mix(1.0, 0.12, w.r)) * 2.0 + 0.5;
-  }`;
-
-/**
- * Tiling detail without the map's squeeze towards the poles (with `CHARTS`): the map's own chart up to the
- * mid-latitudes, a polar chart (looking down the axis) beyond them, cross-faded from 45° to 58°; only that band
- * pays for two lookups. f = repeats round the equator and from pole to pole (the first a touch low, so the detail
- * is square at 35° rather than on the equator); the polar chart matches the second.
- */
-const DETAIL = `
-  #ifdef CHARTS
-    vec4 detailAt(sampler2D t, vec3 n, vec2 uv, vec2 f, float o){
-      float k = smoothstep(0.707, 0.848, abs(n.y));
-      vec2 ue = uv * f + o, up = n.xz * (f.y * 0.3183) + o;
-      vec2 ex = dFdx(ue), ey = dFdy(ue), px = dFdx(up), py = dFdy(up);
-      vec4 a = vec4(0.0), b = vec4(0.0);
-      if (k < 1.0) a = textureGrad(t, ue, ex, ey);
-      if (k > 0.0) b = textureGrad(t, up, px, py);
-      return mix(a, b, k);
-    }
-    // the same with the footprint given: (gx, gy) = uv's screen derivatives, (nx, ny) = those of n.xz (for code after
-    // a discard, where derivatives are undefined)
-    vec4 detailAtG(sampler2D t, vec3 n, vec2 uv, vec2 f, float o, vec2 gx, vec2 gy, vec2 nx, vec2 ny){
-      float k = smoothstep(0.707, 0.848, abs(n.y));
-      vec2 ue = uv * f + o, up = n.xz * (f.y * 0.3183) + o;
-      vec4 a = vec4(0.0), b = vec4(0.0);
-      if (k < 1.0) a = textureGrad(t, ue, gx * f, gy * f);
-      if (k > 0.0) b = textureGrad(t, up, nx * (f.y * 0.3183), ny * (f.y * 0.3183));
-      return mix(a, b, k);
-    }
-  #else
-    #define detailAt(t, n, uv, f, o) texture2D(t, (uv) * (f) + (o))
-    #define detailAtG(t, n, uv, f, o, gx, gy, nx, ny) textureGrad(t, (uv) * (f) + (o), (gx) * (f), (gy) * (f))
-  #endif`;
-
-const AMBER = 'vec3(1.0, 0.56, 0.22)', WHITE = 'vec3(1.0, 0.88, 0.70)';
-
-const levelDefines = (level: QualityLevel): Record<string, string> => (level === 'high' ? { HQ: '', CHARTS: '' } : level === 'low' ? { LQ: '' } : {});
-
-export function earthMaterial(t: EarthTextures, W: number, H: number, level: QualityLevel = quality.level) {
-  return new THREE.ShaderMaterial({
-    defines: levelDefines(level),
-    uniforms: {
-      tLand: { value: t.land }, tColor: { value: t.color }, tData: { value: t.data }, tRegion: { value: t.region }, tLights: { value: t.lights },
-      tClouds: { value: t.clouds }, tWeather: { value: t.weather }, tDetail: { value: t.detail }, tRelief: { value: t.relief }, tSparkle: { value: t.sparkle },
-      sunDir: { value: new THREE.Vector3(1, 0, 0) }, cloudShift: { value: 0 }, texel: { value: new THREE.Vector2(1 / W, 1 / H) },
-      hoverCode: { value: -1 }, selCode: { value: -1 }, time: { value: 0 }, nightLights: { value: 1 }, cloudShadow: { value: 1 },
-      // set when any regionTint has alpha (the globe does it each frame), so other pixels skip the region lookups
-      tintOn: { value: 0 },
-      regionTint: { value: Array.from({ length: 16 }, () => new THREE.Vector4(0, 0, 0, 0)) }, haze: { value: new THREE.Vector4(1, 0.55, 0.3, 0) },
-    },
-    vertexShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vView;
-      void main(){ vUv = vec2(uv.x, 1.0 - uv.y); vN = normalize(position);
-        // the camera in the sphere's own space (space views turn and move their Earth)
-        vec3 cam = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz;
-        vView = cam - position;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-    fragmentShader: `uniform sampler2D tLand, tColor, tData, tRegion, tLights, tDetail, tRelief, tSparkle; uniform vec3 sunDir; uniform float hoverCode, selCode, time, nightLights, cloudShadow, tintOn;
-      uniform vec2 texel; uniform vec4 regionTint[16]; uniform vec4 haze;
-      varying vec2 vUv; varying vec3 vN; varying vec3 vView;
-      ${FRAME}
-      ${BICUBIC}
-      ${AIR}
-      ${CLOUD}
-      ${DETAIL}
-      // the region code of a raster cell (wraps east-west)
-      float codeAt(ivec2 p, ivec2 sz){ p.x = p.x < 0 ? p.x + sz.x : (p.x >= sz.x ? p.x - sz.x : p.x); p.y = clamp(p.y, 0, sz.y - 1);
-        return floor(texelFetch(tRegion, p, 0).r * 255.0 + 0.5); }
-      vec4 tintOf(float c){ vec4 t = c < 16.0 ? regionTint[int(c)] : vec4(0.0); return vec4(t.rgb * t.a, t.a); }
-      // an anti-aliased step: 0 → 1 as e crosses 0, about a pixel wide whatever the zoom
-      float aaStep(float e){ return clamp(e / max(fwidth(e), 1e-5) * 0.85 + 0.5, 0.0, 1.0); }
-      void main(){
-        vec3 n = normalize(vN);
-        vec3 V = normalize(vView);
-        float nv = dot(n, V), nvc = max(nv, 0.0);
-        float dn = dot(n, sunDir);
-        vec2 gx = dFdx(vUv), gy = dFdy(vUv);
-        // fine detail from the tiling noise (mipmapped: it fades to grey with distance instead of aliasing)
-        vec4 d1 = detailAt(tDetail, n, vUv, vec2(33.0, 20.0), 0.0);
-        vec4 d2 = detailAt(tDetail, n, vUv, vec2(124.0, 76.0), 0.37);
-        #ifdef HQ
-          vec4 d3 = detailAt(tDetail, n, vUv, vec2(498.0, 304.0), 0.71);
-        #else
-          vec4 d3 = vec4(0.5);
-        #endif
-        // organic biome edges: look the colour up through a little warp
-        vec2 warp = ((d1.rg - 0.5) * 2.2 + (d2.rg - 0.5) * 0.6 + (d3.rg - 0.5) * 0.16) * texel;
-        vec4 col = texture2D(tColor, vUv + warp);
-        vec4 dat = texture2D(tData, vUv + warp * 0.5);
-        // the coast: cut out of the blurred land field, wiggled by the detail, anti-aliased
-        #ifdef HQ
-          float lf = bicubicR(tLand, vUv);
-        #else
-          float lf = texture2D(tLand, vUv).r;
-        #endif
-        float e = lf - (0.5 + (d1.b - 0.5) * 0.3 + (d2.b - 0.5) * 0.24 + (d3.b - 0.5) * 0.1);
-        float land = aaStep(e);
-        // ── the sea: the pixel map's depth bands, blended
-        float shelf = dat.r * dat.r;
-        vec3 sea = ${lin('sea1')};
-        sea = mix(sea, ${lin('sea2')}, smoothstep(0.012, 0.05, shelf));
-        sea = mix(sea, ${lin('sea3')}, smoothstep(0.07, 0.13, shelf));
-        sea = mix(sea, ${lin('sea4')}, smoothstep(0.2, 0.32, shelf) * 0.85);
-        sea = mix(sea, ${lin('sea5')}, smoothstep(0.42, 0.6, shelf) * 0.7);
-        // warm seas lean teal, cold ones steel; slow currents mottle both
-        sea *= mix(vec3(0.84, 1.07, 1.02), vec3(1.0, 0.98, 1.04), smoothstep(0.25, 0.75, abs(n.y)));
-        sea *= 0.84 + dat.g * 0.32 + (d2.a - 0.5) * 0.07 + (d3.r - 0.5) * 0.06;
-        // turquoise shallows hugging the coast, and a thin line of surf along it (never wider than a few pixels)
-        float sh = smoothstep(-0.5, 0.02, e);
-        sea = mix(sea, ${lin('#3fa9b4')}, sh * sh * sh * (0.2 + shelf * 0.5) * (0.7 + 0.6 * d2.a));
-        float surf = aaStep(e + min(0.05, fwidth(e) * 2.0)) * (1.0 - land);
-        sea = mix(sea, ${lin('sea8')}, surf * 0.3);
-        // ── the land, with a pale strand along its shores (not the ice's)
-        vec3 ground = col.rgb * (0.95 + (d1.a - 0.5) * 0.14 + (d2.a - 0.5) * 0.12 + (d3.a - 0.5) * 0.1);
-        float lum = dot(col.rgb, vec3(0.3, 0.6, 0.1));
-        ground = mix(ground, ${lin('snd7')}, (1.0 - smoothstep(0.0, 0.05, e)) * 0.2 * (1.0 - smoothstep(0.3, 0.55, lum)));
-        vec3 alb = mix(sea, ground, land);
-        // ── regions: province tints (Acts IV–V) and the hovered / selected region, with smooth borders
-        bool tints = tintOn > 0.5;
-        if (tints || hoverCode > 0.0 || selCode > 0.0) {
-          ivec2 sz = textureSize(tRegion, 0);
-          vec2 rp = vUv * vec2(sz) - 0.5;
-          ivec2 i0 = ivec2(floor(rp));
-          vec2 fr = rp - floor(rp);
-          float c00 = codeAt(i0, sz), c10 = codeAt(i0 + ivec2(1, 0), sz), c01 = codeAt(i0 + ivec2(0, 1), sz), c11 = codeAt(i0 + ivec2(1, 1), sz);
-          vec4 w = vec4((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
-          if (tints) {
-            vec4 tc = tintOf(c00) * w.x + tintOf(c10) * w.y + tintOf(c01) * w.z + tintOf(c11) * w.w;
-            if (tc.a > 0.0) alb = mix(alb, tc.rgb / tc.a * (0.85 + (d2.a - 0.5) * 0.2), tc.a * land);
-          }
-          for (int k = 0; k < 2; k++) {
-            float want = k == 0 ? hoverCode : selCode;
-            if (want <= 0.0) continue;
-            float mf = dot(w, vec4(c00 == want, c10 == want, c01 == want, c11 == want));
-            float inside = aaStep(mf - 0.5);
-            // a rim just inside the border: a couple of pixels from far out, a thin band close in
-            float rim = inside * (1.0 - smoothstep(0.5, 0.5 + max(fwidth(mf) * 2.2, 0.16), mf));
-            vec3 tint = k == 1 ? vec3(1.0, 0.80, 0.38) : vec3(1.0, 0.94, 0.80);
-            alb = mix(alb, tint, (inside * (k == 1 ? 0.2 : 0.13) + rim * (k == 1 ? 0.85 : 0.6)) * land);
-          }
-        }
-        // ── light: relief, a soft terminator with the sunset's colours along it, the clouds' shadows
-        vec3 east = eastOf(n), north = cross(n, east);
-        vec2 slope = (dat.ba - 0.5) / 6.0;
-        #ifdef HQ
-          // fine relief from the tiling slope map, by how rugged the land is here
-          vec4 rA = texture2D(tRelief, vUv * vec2(124.0, 76.0) + 0.37);
-          vec4 rB = texture2D(tRelief, vUv * vec2(498.0, 304.0) + 0.71);
-          slope += ((rA.rg - 0.5) * 0.03 + (rB.rg - 0.5) * 0.014) * (0.1 + col.a * 1.6);
-        #endif
-        vec3 Nr = normalize(n - (east * slope.x + north * slope.y) * 14.0 * land);
-        vec3 sT = sunDir - n * dn;
-        // relief is shaded by a light from the sun's side but always low in the sky (like a relief map), so the
-        // ranges stand out even under a high sun; near the terminator the real sun rakes them as well
-        float sTl = length(sT);
-        vec3 Lr = normalize((sTl > 0.05 ? sT / sTl : normalize(north - east)) * 0.8 + n * 0.6);
-        float relief = 1.0 + (dot(Nr, Lr) - dot(n, Lr)) * 1.6 + (dot(Nr, sunDir) - dn) / max(dn + 0.25, 0.22) * 0.8 * smoothstep(-0.12, 0.08, dn);
-        relief = clamp(relief, 0.3, 1.8);
-        // a painted terminator: bright almost to the edge, then a soft fall into the night
-        float day = smoothstep(-0.07, 0.26, dn) * (0.8 + 0.2 * clamp(dn, 0.0, 1.0));
-        // the cloud above the point the sun shines through (only where there's sun to block)
-        float shade = 1.0;
-        #ifndef LQ
-          if (day * cloudShadow > 0.0) {
-            float cosLat = max(length(n.xz), 0.08);
-            vec2 sOff = vec2(dot(sT, east) / (6.2832 * cosLat), -dot(sT, north) / 3.1416) * 0.012;
-            float deep;
-            float cd = cloudAtG(vUv + sOff, gx, gy, deep);
-            shade = 1.0 - smoothstep(0.4, 0.8, cd) * (0.3 + deep * 0.25) * cloudShadow;
-          }
-        #endif
-        vec3 sunC = sunTint(dn);
-        vec3 sky = vec3(0.07, 0.10, 0.19) * smoothstep(-0.2, 0.3, dn);
-        // moonlight: the land a shade lighter than the sea, so the night side keeps its shape
-        vec3 moon = vec3(0.020, 0.029, 0.064) * (1.0 + land * (0.7 + (relief - 1.0) * 0.6));
-        vec3 c = alb * (day * relief * shade * sunC * 1.3 + sky + moon);
-        // the sea: a broad sheen and a bright glint where the sun reflects, the sky's reflection towards the limb
-        float water = 1.0 - land;
-        vec3 Nw = n;
-        #ifdef HQ
-          // wind on the water: two layers of ripples sliding across each other break the glint up
-          vec2 rip = texture2D(tRelief, vUv * vec2(246.0, 150.0) + vec2(time * 0.004, time * 0.002)).rg + texture2D(tRelief, vUv * vec2(436.0, 266.0) - vec2(time * 0.003, -time * 0.005)).rg - 1.0;
-          Nw = normalize(n + (east * rip.x + north * rip.y) * 0.13);
-        #endif
-        // (the half vector vanishes where the sun stands exactly behind the point: normalize() of it is NaN)
-        vec3 hv = sunDir + V;
-        float nh = max(dot(Nw, hv * inversesqrt(max(dot(hv, hv), 1e-12))), 0.0);
-        // calm water mirrors the sun, ruffled water spreads it
-        float calm = 0.55 + dat.g * 0.9;
-        float glint = pow(nh, 36.0) * 0.12 + pow(nh, 260.0 * calm) * 0.55 * calm + pow(nh, 1400.0) * 0.5;
-        c += sunC * vec3(1.0, 0.93, 0.80) * glint * water * smoothstep(0.0, 0.2, dn) * shade;
-        // (where the ground faces the camera head-on, dot(n, V) rounds to a hair over 1: pow() of the negative base
-        // is undefined, and WebKitGTK's driver path returns NaN, which the bloom then spread into a flashing square)
-        c += ${lin('sky3')} * pow(max(1.0 - nvc, 0.0), 4.0) * water * day * 0.35;
-        // city lights on the night side: amber sodium and white LED, brighter where the lookup shrinks many into one
-        float night = (1.0 - smoothstep(-0.15, 0.05, dn)) * land * nightLights;
-        if (night > 0.0) {
-          vec2 li = textureGrad(tLights, vUv, gx, gy).rg;
-          // texels of the lights map per pixel
-          float span = log2(max(abs(gx.x), abs(gy.x)) * float(textureSize(tLights, 0).x) + 1e-5);
-          vec3 glow = (li.r * ${AMBER} + li.g * ${WHITE}) * (1.0 + clamp(span, 0.0, 1.5) * 0.35);
-          #ifdef HQ
-            // close up each glow breaks into the lights it's made of, and they twinkle, each to its own beat
-            // (from far out the noise averages away and the glow is whole again)
-            vec2 sp = textureGrad(tSparkle, vUv * vec2(590.0, 360.0), gx * vec2(590.0, 360.0), gy * vec2(590.0, 360.0)).rg;
-            glow *= mix(1.0, 0.3 + sp.r * 5.0 * (0.8 + 0.2 * sin(time * (1.2 + sp.g * 2.6) + sp.g * 60.0)), clamp(-span * 0.5, 0.0, 1.0));
-          #endif
-          c += glow * night * 1.35;
-        }
-        // the air: a veil that thickens towards the limb, blue by day, warm at dusk; waste heat turns it warm,
-        // lets it reach further in and washes the land a little
-        float od = 1.0 / max(nvc, 0.05) - 1.0;
-        float veil = 1.0 - exp(-od * mix(0.075, 0.16, haze.a));
-        vec3 air = airGlow(dn);
-        air = mix(air, haze.rgb * smoothstep(-0.2, 0.2, dn), haze.a * 0.75);
-        c = mix(c, c * vec3(1.12, 0.96, 0.82), haze.a * land * day * 0.6);
-        c = c * (1.0 - veil * 0.55) + air * veil * 0.75;
-        // the last pixel melts into the halo beyond it, so the limb never stair-steps
-        float edge = 1.0 - clamp(nvc / max(fwidth(nv) * 1.5, 1e-4), 0.0, 1.0);
-        c = mix(c, haloAt(0.0, dn, -dot(V, sunDir)), edge);
-        gl_FragColor = vec4(c, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
-  });
+function bicubicR(t: TextureNode, uvCoord: Node<'vec2'>, gx: Node<'vec2'>, gy: Node<'vec2'>): Node<'float'> {
+  const size = vec2(textureSize(t, int(0)) as unknown as Node<'uvec2'>);
+  const p0 = uvCoord.mul(size).sub(0.5);
+  const f = fract(p0);
+  const p = p0.sub(f);
+  const xc = bsW(f.x);
+  const yc = bsW(f.y);
+  const c = vec4(p.x, p.x, p.y, p.y).add(vec4(-0.5, 1.5, -0.5, 1.5));
+  const s = vec4(xc.x.add(xc.y), xc.z.add(xc.w), yc.x.add(yc.y), yc.z.add(yc.w));
+  const o = c.add(vec4(xc.y, xc.w, yc.y, yc.w).div(s)).div(vec4(size.x, size.x, size.y, size.y));
+  const s0 = t.sample(vec2(o.x, o.z)).grad(gx, gy).r;
+  const s1 = t.sample(vec2(o.y, o.z)).grad(gx, gy).r;
+  const s2 = t.sample(vec2(o.x, o.w)).grad(gx, gy).r;
+  const s3 = t.sample(vec2(o.y, o.w)).grad(gx, gy).r;
+  const sx = s.x.div(s.x.add(s.y));
+  const sy = s.z.div(s.z.add(s.w));
+  return mix(mix(s3, s2, sx), mix(s1, s0, sx), sy) as unknown as Node<'float'>;
 }
 
-export function cloudMaterial(t: EarthTextures, level: QualityLevel = quality.level) {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false,
-    defines: levelDefines(level),
-    uniforms: {
-      tClouds: { value: t.clouds }, tWeather: { value: t.weather }, tRelief: { value: t.relief }, tLights: { value: t.lights },
-      sunDir: { value: new THREE.Vector3(1, 0, 0) }, cloudShift: { value: 0 }, opacity: { value: 0.85 },
-    },
-    vertexShader: `uniform float cloudShift; varying vec2 vUv; varying vec3 vN; varying vec3 vView; varying vec2 vTurn;
-      void main(){ vUv = vec2(uv.x, 1.0 - uv.y); vN = normalize(position);
-        vView = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz - position;
-        vTurn = vec2(cos(cloudShift * 6.2832), sin(cloudShift * 6.2832));
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-    fragmentShader: `uniform sampler2D tRelief, tLights; uniform vec3 sunDir; uniform float opacity; varying vec2 vUv; varying vec3 vN; varying vec3 vView; varying vec2 vTurn;
-      ${FRAME}
-      ${AIR}
-      ${CLOUD}
-      ${DETAIL}
-      void main(){
-        vec3 n = normalize(vN);
-        vec3 nt = vec3(n.x * vTurn.x - n.z * vTurn.y, n.y, n.z * vTurn.x + n.x * vTurn.y);
-        // every screen-space derivative is taken here, before the discard: after it they are undefined (a pixel's
-        // neighbours may have stopped), and every lookup below is given its footprint explicitly
-        vec2 gx = dFdx(vUv), gy = dFdy(vUv), nx = dFdx(nt.xz), ny = dFdy(nt.xz);
-        float deep;
-        float d0 = cloudAtG(vUv, gx, gy, deep);
-        // clear sky stops here: nothing below can lift it to the cloud's edge
-        if (d0 < 0.2) discard;
-        float dn = dot(n, sunDir);
-        // billows from the tiling detail, riding east with the cloud (mipmapped: frilly up close, smooth from far out)
-        vec2 uv = vUv - vec2(cloudShift, 0.0);
-        float bA = detailAtG(tRelief, nt, uv, vec2(52.0, 32.0), 0.0, gx, gy, nx, ny).a, bB = detailAtG(tRelief, nt, uv, vec2(194.0, 118.0), 0.5, gx, gy, nx, ny).a;
-        float d = d0 + (bA - 0.55) * 0.26 + (bB - 0.55) * 0.14;
-        // soft at the edge, a thin veil first, thickening slowly into solid cloud (deep weather more so)
-        float a = smoothstep(0.40, 0.64, d) * (0.5 + (0.32 + deep * 0.18) * smoothstep(0.55, 1.05, d));
-        // puffy: lit where the cloud thins towards the sun, shaded where it thickens; deep cloud stands taller
-        float self = 0.5 + (bA - 0.5) * 0.3 + (bB - 0.5) * 0.2 + (d - 0.55) * 0.7;
-        #ifdef HQ
-          vec3 east = eastOf(n), north = cross(n, east);
-          vec3 sT = sunDir - n * dn;
-          vec2 off = vec2(dot(sT, east) / max(length(n.xz), 0.08), -dot(sT, north) * 2.0) * 0.004;
-          float deep2;
-          self += (d0 - cloudAtG(vUv + off, gx, gy, deep2)) * (1.2 + deep * 2.4);
-        #endif
-        self = clamp(self, 0.0, 1.0);
-        // clouds stand in the light a little after the ground below has lost it
-        float lit = smoothstep(-0.16, 0.34, dn + 0.03);
-        vec3 body = mix(vec3(0.60, 0.68, 0.84) * (1.0 - deep * 0.22), vec3(1.0), self);
-        vec3 c = body * sunTint(dn + 0.05) * lit * 0.97 + vec3(0.020, 0.027, 0.052) * (1.0 - lit);
-        #ifdef HQ
-          // the towns' glow on the cloud's underside
-          // (blurred four levels: the footprint ×16)
-          vec2 li = textureGrad(tLights, vUv, gx * 16.0, gy * 16.0).rg;
-          c += (li.r * ${AMBER} + li.g * ${WHITE}) * (1.0 - smoothstep(-0.15, 0.05, dn)) * 0.3;
-        #endif
-        // less opacity clears the thin veils first and leaves the cloud's white heart (a wash of grey over the
-        // whole map would muddy it); edge-on at the limb the shell fades into the air
-        a = smoothstep(1.0 - opacity, 1.3 - opacity * 0.3, a) * min(1.0, opacity * 3.0);
-        a *= smoothstep(0.0, 0.2, dot(n, normalize(vView)));
-        gl_FragColor = vec4(c, a * mix(0.6, 1.0, lit));
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
+/** Sunlight reddening as the sun sinks towards the horizon. */
+function sunTint(dn: Node<'float'>): Node<'vec3'> {
+  return mix(vec3(1.0, 0.47, 0.21), vec3(1.0, 0.97, 0.92), smoothstep(-0.06, 0.24, dn)) as unknown as Node<'vec3'>;
+}
+
+/** Atmospheric scatter tint by sun elevation. */
+function airGlow(dn: Node<'float'>): Node<'vec3'> {
+  return mix(vec3(0.72, 0.30, 0.13), vec3(0.30, 0.58, 1.0), smoothstep(-0.03, 0.24, dn)).mul(
+    smoothstep(-0.2, 0.04, dn),
+  ) as unknown as Node<'vec3'>;
+}
+
+/** Limb halo colour by height `h` above ground (in planet radii), sun height `dn`, and forward-scatter `fwd`. */
+function haloAt(h: Node<'float'>, dn: Node<'float'>, fwd: Node<'float'>): Node<'vec3'> {
+  const thin = exp(h.negate().div(0.007));
+  const wide = exp(h.negate().div(0.04));
+  const dayK = smoothstep(-0.03, 0.24, dn);
+  const lit = smoothstep(-0.2, 0.04, dn);
+  const c0 = airGlow(dn)
+    .mul(thin)
+    .mul(0.85)
+    .add(mix(vec3(0.20, 0.17, 0.40), vec3(0.26, 0.52, 1.0), dayK).mul(lit).mul(wide).mul(0.25))
+    .add(vec3(0.70, 0.86, 1.0).mul(thin).mul(thin).mul(dayK).mul(0.4));
+  const c = c0.mul(float(1.0).add(pow(max(fwd, 0.0), 6.0).mul(2.4)));
+  const g = h.sub(0.012).div(0.009);
+  return c.add(vec3(0.0025, 0.0055, 0.006).mul(exp(g.mul(g).negate())).mul(lit.oneMinus())) as unknown as Node<'vec3'>;
+}
+
+/**
+ * Cloud density & depth at `uvCoord` with explicit screen-space gradients (safe inside non-uniform branches
+ * and after `Discard()` in WGSL).
+ */
+function cloudAtG(
+  tClouds: TextureNode,
+  tWeather: TextureNode,
+  cloudShift: Node<'float'>,
+  uvCoord: Node<'vec2'>,
+  gx: Node<'vec2'>,
+  gy: Node<'vec2'>,
+): { density: Node<'float'>; deep: Node<'float'> } {
+  const w = tWeather.sample(uvCoord).grad(gx, gy);
+  const warp = vec2(w.g, w.b).sub(0.5).mul(WEATHER_WARP);
+  const nz = tClouds.sample(uvCoord.add(warp).sub(vec2(cloudShift, 0.0))).grad(gx, gy).r;
+  const density = nz.sub(mix(1.0, 0.12, w.r)).mul(2.0).add(0.5) as unknown as Node<'float'>;
+  return { density, deep: w.a as unknown as Node<'float'> };
+}
+
+/**
+ * Tiling detail without polar pinch (`charts = true`): equirectangular chart up to mid-latitudes, polar chart
+ * beyond, cross-faded 45°–58°, using pre-hoisted derivatives `(gx, gy)` for `uv` and `(nx, ny)` for `n.xz`.
+ */
+function detailAtG(
+  t: TextureNode,
+  n: Node<'vec3'>,
+  uvCoord: Node<'vec2'>,
+  fx: number,
+  fy: number,
+  o: number,
+  gx: Node<'vec2'>,
+  gy: Node<'vec2'>,
+  nx: Node<'vec2'>,
+  ny: Node<'vec2'>,
+  charts: boolean,
+): Node<'vec4'> {
+  const f = vec2(fx, fy);
+  if (!charts) {
+    return t.sample(uvCoord.mul(f).add(o)).grad(gx.mul(f), gy.mul(f)) as unknown as Node<'vec4'>;
+  }
+  const k = smoothstep(0.707, 0.848, abs(n.y));
+  const ue = uvCoord.mul(f).add(o);
+  const pf = fy * 0.3183;
+  const up = vec2(n.x, n.z).mul(pf).add(o);
+  const a = vec4(0.0).toVar();
+  const b = vec4(0.0).toVar();
+  If(k.lessThan(1.0), () => {
+    a.assign(t.sample(ue).grad(gx.mul(f), gy.mul(f)));
   });
+  If(k.greaterThan(0.0), () => {
+    b.assign(t.sample(up).grad(nx.mul(pf), ny.mul(pf)));
+  });
+  return mix(a, b, k) as unknown as Node<'vec4'>;
+}
+
+export function earthMaterial(t: EarthTextures, W: number, H: number, level: QualityLevel = quality.level): EarthMaterial {
+  const hq = level === 'high';
+  const charts = hq;
+  const lq = level === 'low';
+
+  const uSunDir = uniform(new THREE.Vector3(1, 0, 0));
+  const uCloudShift = uniform(0);
+  const uTime = uniform(0);
+  const uHoverCode = uniform(-1);
+  const uSelCode = uniform(-1);
+  const uNightLights = uniform(1);
+  const uCloudShadow = uniform(1);
+  const uTintOn = uniform(0);
+  const regionTint = Array.from({ length: 16 }, () => new THREE.Vector4(0, 0, 0, 0));
+  const uRegionTint = uniformArray(regionTint, 'vec4');
+  const uHaze = uniform(new THREE.Vector4(1, 0.55, 0.3, 0));
+
+  const tLand = texture(t.land);
+  const tColor = texture(t.color);
+  const tData = texture(t.data);
+  const tRegion = texture(t.region);
+  const tLights = texture(t.lights);
+  const tClouds = texture(t.clouds);
+  const tWeather = texture(t.weather);
+  const tDetail = texture(t.detail);
+  const tRelief = texture(t.relief);
+  const tSparkle = texture(t.sparkle);
+
+  const texel = vec2(1 / W, 1 / H);
+  const vUv = varying(vec2(uv().x, uv().y.oneMinus()), 'vEarthUv');
+  const vN = varying(normalize(positionGeometry), 'vEarthN');
+  const camLocal = modelWorldMatrixInverse.mul(vec4(cameraPosition, 1.0)).xyz;
+  const vView = varying(camLocal.sub(positionGeometry), 'vEarthView');
+
+  const sea1 = linVec3('sea1');
+  const sea2 = linVec3('sea2');
+  const sea3 = linVec3('sea3');
+  const sea4 = linVec3('sea4');
+  const sea5 = linVec3('sea5');
+  const seaShallows = linVec3('#3fa9b4');
+  const sea8 = linVec3('sea8');
+  const snd7 = linVec3('snd7');
+  const sky3 = linVec3('sky3');
+
+  const surfaceColor = Fn(() => {
+    const n = normalize(vN);
+    const V = normalize(vView);
+    const nv = dot(n, V);
+    const nvc = max(nv, 0.0);
+    const dn = dot(n, uSunDir);
+
+    // Hoist all screen-space derivatives in uniform control flow for WGSL validity
+    const gx = dFdx(vUv).toVar();
+    const gy = dFdy(vUv).toVar();
+    const nXZ = vec2(n.x, n.z);
+    const nx = dFdx(nXZ).toVar();
+    const ny = dFdy(nXZ).toVar();
+    const fwNv = fwidth(nv).toVar();
+
+    // Fine detail from the tiling noise (mipmapped: fades to grey with distance instead of aliasing)
+    const d1 = detailAtG(tDetail, n, vUv, 33.0, 20.0, 0.0, gx, gy, nx, ny, charts);
+    const d2 = detailAtG(tDetail, n, vUv, 124.0, 76.0, 0.37, gx, gy, nx, ny, charts);
+    const d3 = hq ? detailAtG(tDetail, n, vUv, 498.0, 304.0, 0.71, gx, gy, nx, ny, charts) : vec4(0.5);
+
+    // Organic biome edges: look the colour up through a little warp
+    const warp = vec2(d1.r, d1.g)
+      .sub(0.5)
+      .mul(2.2)
+      .add(vec2(d2.r, d2.g).sub(0.5).mul(0.6))
+      .add(vec2(d3.r, d3.g).sub(0.5).mul(0.16))
+      .mul(texel);
+    const col = tColor.sample(vUv.add(warp));
+    const dat = tData.sample(vUv.add(warp.mul(0.5)));
+
+    // Coast: cut out of the blurred land field, wiggled by the detail, anti-aliased
+    const lf = hq ? bicubicR(tLand, vUv, gx, gy) : tLand.sample(vUv).r;
+    const e = lf.sub(
+      float(0.5)
+        .add(d1.b.sub(0.5).mul(0.3))
+        .add(d2.b.sub(0.5).mul(0.24))
+        .add(d3.b.sub(0.5).mul(0.1)),
+    );
+    const fwE = fwidth(e).toVar();
+    const land = clamp(e.div(max(fwE, 1e-5)).mul(0.85).add(0.5), 0.0, 1.0);
+    const eSurf = e.add(min(0.05, fwE.mul(2.0)));
+    const fwESurf = fwidth(eSurf).toVar();
+    const surf = clamp(eSurf.div(max(fwESurf, 1e-5)).mul(0.85).add(0.5), 0.0, 1.0).mul(land.oneMinus());
+
+    // ── Sea: depth bands, blended
+    const shelf = dat.r.mul(dat.r);
+    let sea: Node<'vec3'> = sea1 as unknown as Node<'vec3'>;
+    sea = mix(sea, sea2, smoothstep(0.012, 0.05, shelf)) as unknown as Node<'vec3'>;
+    sea = mix(sea, sea3, smoothstep(0.07, 0.13, shelf)) as unknown as Node<'vec3'>;
+    sea = mix(sea, sea4, smoothstep(0.2, 0.32, shelf).mul(0.85)) as unknown as Node<'vec3'>;
+    sea = mix(sea, sea5, smoothstep(0.42, 0.6, shelf).mul(0.7)) as unknown as Node<'vec3'>;
+    // Warm seas lean teal, cold ones steel; slow currents mottle both
+    sea = sea.mul(mix(vec3(0.84, 1.07, 1.02), vec3(1.0, 0.98, 1.04), smoothstep(0.25, 0.75, abs(n.y)))) as unknown as Node<'vec3'>;
+    sea = sea.mul(
+      float(0.84)
+        .add(dat.g.mul(0.32))
+        .add(d2.a.sub(0.5).mul(0.07))
+        .add(d3.r.sub(0.5).mul(0.06)),
+    ) as unknown as Node<'vec3'>;
+    // Turquoise shallows hugging the coast, and a thin line of surf along it
+    const sh = smoothstep(-0.5, 0.02, e);
+    sea = mix(
+      sea,
+      seaShallows,
+      sh.mul(sh).mul(sh).mul(float(0.2).add(shelf.mul(0.5))).mul(float(0.7).add(d2.a.mul(0.6))),
+    ) as unknown as Node<'vec3'>;
+    sea = mix(sea, sea8, surf.mul(0.3)) as unknown as Node<'vec3'>;
+
+    // ── Land, with a pale strand along its shores (not the ice's)
+    const ground0 = col.rgb.mul(
+      float(0.95)
+        .add(d1.a.sub(0.5).mul(0.14))
+        .add(d2.a.sub(0.5).mul(0.12))
+        .add(d3.a.sub(0.5).mul(0.1)),
+    );
+    const lum = dot(col.rgb, vec3(0.3, 0.6, 0.1));
+    const ground = mix(ground0, snd7, smoothstep(0.0, 0.05, e).oneMinus().mul(0.2).mul(smoothstep(0.3, 0.55, lum).oneMinus()));
+    const alb = mix(sea, ground, land).toVar();
+
+    // ── Regions: province tints (Acts IV–V) and hovered / selected region with smooth borders
+    const regActive = uTintOn.greaterThan(0.5).or(uHoverCode.greaterThan(0.0)).or(uSelCode.greaterThan(0.0));
+    If(regActive, () => {
+      const sz = ivec2(textureSize(tRegion, int(0)) as unknown as Node<'uvec2'>);
+      const szF = vec2(sz);
+      const rp = vUv.mul(szF).sub(0.5);
+      const rpFloor = floor(rp);
+      const i0 = ivec2(rpFloor);
+      const fr = rp.sub(rpFloor);
+
+      const codeAt = (px: Node<'int'>, py: Node<'int'>) => {
+        const wx = px.lessThan(0).select(px.add(sz.x), px.greaterThanEqual(sz.x).select(px.sub(sz.x), px));
+        const wy = py.lessThan(0).select(int(0), py.greaterThanEqual(sz.y).select(sz.y.sub(1), py));
+        return floor(tRegion.load(ivec2(wx, wy)).r.mul(255.0).add(0.5));
+      };
+      const tintOf = (code: Node<'float'>) => {
+        const idx = int(clamp(code, 0.0, 15.0));
+        const raw = uRegionTint.element(idx) as unknown as Node<'vec4'>;
+        const rt = code.lessThan(16.0).select(raw, vec4(0.0));
+        return vec4(rt.rgb.mul(rt.a), rt.a);
+      };
+
+      const c00 = codeAt(i0.x, i0.y);
+      const c10 = codeAt(i0.x.add(1), i0.y);
+      const c01 = codeAt(i0.x, i0.y.add(1));
+      const c11 = codeAt(i0.x.add(1), i0.y.add(1));
+      const w = vec4(
+        fr.x.oneMinus().mul(fr.y.oneMinus()),
+        fr.x.mul(fr.y.oneMinus()),
+        fr.x.oneMinus().mul(fr.y),
+        fr.x.mul(fr.y),
+      );
+
+      If(uTintOn.greaterThan(0.5), () => {
+        const tc = tintOf(c00)
+          .mul(w.x)
+          .add(tintOf(c10).mul(w.y))
+          .add(tintOf(c01).mul(w.z))
+          .add(tintOf(c11).mul(w.w));
+        If(tc.a.greaterThan(0.0), () => {
+          alb.assign(mix(alb, tc.rgb.div(max(tc.a, 1e-5)).mul(float(0.85).add(d2.a.sub(0.5).mul(0.2))), tc.a.mul(land)));
+        });
+      });
+
+      const applyRegionHighlight = (want: Node<'float'>, tintCol: Node<'vec3'>, fillA: number, rimA: number) => {
+        const m00 = c00.equal(want).select(float(1.0), float(0.0));
+        const m10 = c10.equal(want).select(float(1.0), float(0.0));
+        const m01 = c01.equal(want).select(float(1.0), float(0.0));
+        const m11 = c11.equal(want).select(float(1.0), float(0.0));
+        const mf = dot(w, vec4(m00, m10, m01, m11));
+        const fwMf = fwidth(mf);
+        const inside = clamp(mf.sub(0.5).div(max(fwMf, 1e-5)).mul(0.85).add(0.5), 0.0, 1.0);
+        const rim = inside.mul(smoothstep(0.5, max(fwMf.mul(2.2), 0.16).add(0.5), mf).oneMinus());
+        alb.assign(mix(alb, tintCol, inside.mul(fillA).add(rim.mul(rimA)).mul(land)));
+      };
+
+      If(uHoverCode.greaterThan(0.0), () => {
+        applyRegionHighlight(uHoverCode, vec3(1.0, 0.94, 0.80), 0.13, 0.6);
+      });
+      If(uSelCode.greaterThan(0.0), () => {
+        applyRegionHighlight(uSelCode, vec3(1.0, 0.80, 0.38), 0.2, 0.85);
+      });
+    });
+
+    // ── Light: relief, painted terminator, cloud shadows
+    const east = eastOf(n);
+    const north = cross(n, east);
+    const baseSlope = vec2(dat.b, dat.a).sub(0.5).div(6.0);
+    const slope = baseSlope.toVar();
+    if (hq) {
+      const rA = tRelief.sample(vUv.mul(vec2(124.0, 76.0)).add(0.37));
+      const rB = tRelief.sample(vUv.mul(vec2(498.0, 304.0)).add(0.71));
+      const fine = vec2(rA.r, rA.g)
+        .sub(0.5)
+        .mul(0.03)
+        .add(vec2(rB.r, rB.g).sub(0.5).mul(0.014))
+        .mul(float(0.1).add(col.a.mul(1.6)));
+      slope.addAssign(fine);
+    }
+    const Nr = normalize(n.sub(east.mul(slope.x).add(north.mul(slope.y)).mul(14.0).mul(land)));
+    const sT = uSunDir.sub(n.mul(dn));
+    const sTl = length(sT);
+    const sTDir = sTl.greaterThan(0.05).select(sT.div(max(sTl, 0.05)), normalize(north.sub(east)));
+    const Lr = normalize(sTDir.mul(0.8).add(n.mul(0.6)));
+    const relief = clamp(
+      float(1.0)
+        .add(dot(Nr, Lr).sub(dot(n, Lr)).mul(1.6))
+        .add(dot(Nr, uSunDir).sub(dn).div(max(dn.add(0.25), 0.22)).mul(0.8).mul(smoothstep(-0.12, 0.08, dn))),
+      0.3,
+      1.8,
+    );
+    const day = smoothstep(-0.07, 0.26, dn).mul(float(0.8).add(clamp(dn, 0.0, 1.0).mul(0.2)));
+
+    const shade = float(1.0).toVar();
+    if (!lq) {
+      If(day.mul(uCloudShadow).greaterThan(0.0), () => {
+        const cosLat = max(length(nXZ), 0.08);
+        const sOff = vec2(dot(sT, east).div(cosLat.mul(6.2832)), dot(sT, north).negate().div(3.1416)).mul(0.012);
+        const cl = cloudAtG(tClouds, tWeather, uCloudShift, vUv.add(sOff), gx, gy);
+        shade.assign(float(1.0).sub(smoothstep(0.4, 0.8, cl.density).mul(float(0.3).add(cl.deep.mul(0.25))).mul(uCloudShadow)));
+      });
+    }
+
+    const sunC = sunTint(dn);
+    const sky = vec3(0.07, 0.10, 0.19).mul(smoothstep(-0.2, 0.3, dn));
+    const moon = vec3(0.020, 0.029, 0.064).mul(float(1.0).add(land.mul(float(0.7).add(relief.sub(1.0).mul(0.6)))));
+    const c = alb.mul(day.mul(relief).mul(shade).mul(sunC).mul(1.3).add(sky).add(moon)).toVar();
+
+    // Sea glint & Fresnel sky reflection
+    const water = land.oneMinus();
+    let Nw: Node<'vec3'> = n;
+    if (hq) {
+      const r1 = tRelief.sample(vUv.mul(vec2(246.0, 150.0)).add(vec2(uTime.mul(0.004), uTime.mul(0.002))));
+      const r2 = tRelief.sample(vUv.mul(vec2(436.0, 266.0)).sub(vec2(uTime.mul(0.003), uTime.mul(-0.005))));
+      const rip = vec2(r1.r, r1.g).add(vec2(r2.r, r2.g)).sub(1.0);
+      Nw = normalize(n.add(east.mul(rip.x).add(north.mul(rip.y)).mul(0.13)));
+    }
+    const hv = uSunDir.add(V);
+    const nh = max(dot(Nw, hv.mul(inversesqrt(max(dot(hv, hv), 1e-12)))), 0.0);
+    const calm = float(0.55).add(dat.g.mul(0.9));
+    const glint = pow(nh, 36.0).mul(0.12).add(pow(nh, calm.mul(260.0)).mul(0.55).mul(calm)).add(pow(nh, 1400.0).mul(0.5));
+    c.addAssign(sunC.mul(vec3(1.0, 0.93, 0.80)).mul(glint).mul(water).mul(smoothstep(0.0, 0.2, dn)).mul(shade));
+    c.addAssign(sky3.mul(pow(max(float(1.0).sub(nvc), 0.0), 4.0)).mul(water).mul(day).mul(0.35));
+
+    // City lights on the night side
+    const night = smoothstep(-0.15, 0.05, dn).oneMinus().mul(land).mul(uNightLights);
+    If(night.greaterThan(0.0), () => {
+      const li = tLights.sample(vUv).grad(gx, gy);
+      const lightsW = vec2(textureSize(tLights, int(0)) as unknown as Node<'uvec2'>).x;
+      const span = log2(max(abs(gx.x), abs(gy.x)).mul(lightsW).add(1e-5));
+      const glow = AMBER.mul(li.r).add(WHITE.mul(li.g)).mul(float(1.0).add(clamp(span, 0.0, 1.5).mul(0.35))).toVar();
+      if (hq) {
+        const spScale = vec2(590.0, 360.0);
+        const sp = tSparkle.sample(vUv.mul(spScale)).grad(gx.mul(spScale), gy.mul(spScale));
+        const twinkle = float(0.8).add(sin(uTime.mul(float(1.2).add(sp.g.mul(2.6))).add(sp.g.mul(60.0))).mul(0.2));
+        glow.mulAssign(mix(1.0, float(0.3).add(sp.r.mul(5.0).mul(twinkle)), clamp(span.negate().mul(0.5), 0.0, 1.0)));
+      }
+      c.addAssign(glow.mul(night).mul(1.35));
+    });
+
+    // Atmospheric veil & waste-heat haze
+    const od = float(1.0).div(max(nvc, 0.05)).sub(1.0);
+    const veil = float(1.0).sub(exp(od.negate().mul(mix(0.075, 0.16, uHaze.w))));
+    const air = mix(airGlow(dn), uHaze.rgb.mul(smoothstep(-0.2, 0.2, dn)), uHaze.w.mul(0.75));
+    c.assign(mix(c, c.mul(vec3(1.12, 0.96, 0.82)), uHaze.w.mul(land).mul(day).mul(0.6)));
+    c.assign(c.mul(float(1.0).sub(veil.mul(0.55))).add(air.mul(veil).mul(0.75)));
+
+    // Limb anti-aliasing blend into the outer halo
+    const edge = float(1.0).sub(clamp(nvc.div(max(fwNv.mul(1.5), 1e-4)), 0.0, 1.0));
+    c.assign(mix(c, haloAt(float(0.0), dn, dot(V, uSunDir).negate()), edge));
+    return c;
+  });
+
+  const mat = new THREE.MeshBasicNodeMaterial({ fog: false });
+  mat.colorNode = surfaceColor();
+  mat.userData.isEarth = true;
+
+  const u: EarthUniforms = {
+    sunDir: uSunDir,
+    cloudShift: uCloudShift,
+    time: uTime,
+    hoverCode: uHoverCode,
+    selCode: uSelCode,
+    nightLights: uNightLights,
+    cloudShadow: uCloudShadow,
+    tintOn: uTintOn,
+    regionTint,
+    haze: uHaze,
+  };
+  return Object.assign(mat, { u }) as EarthMaterial;
+}
+
+export function cloudMaterial(t: EarthTextures, level: QualityLevel = quality.level): CloudMaterial {
+  const hq = level === 'high';
+  const charts = hq;
+
+  const uSunDir = uniform(new THREE.Vector3(1, 0, 0));
+  const uCloudShift = uniform(0);
+  const uOpacity = uniform(0.85);
+
+  const tClouds = texture(t.clouds);
+  const tWeather = texture(t.weather);
+  const tRelief = texture(t.relief);
+  const tLights = texture(t.lights);
+
+  const vUv = varying(vec2(uv().x, uv().y.oneMinus()), 'vCloudUv');
+  const vN = varying(normalize(positionGeometry), 'vCloudN');
+  const camLocal = modelWorldMatrixInverse.mul(vec4(cameraPosition, 1.0)).xyz;
+  const vView = varying(camLocal.sub(positionGeometry), 'vCloudView');
+  const turnAngle = uCloudShift.mul(6.2832);
+  const vTurn = varying(vec2(cos(turnAngle), sin(turnAngle)), 'vCloudTurn');
+
+  const cloudColor = Fn(() => {
+    const n = normalize(vN);
+    const nt = vec3(n.x.mul(vTurn.x).sub(n.z.mul(vTurn.y)), n.y, n.z.mul(vTurn.x).add(n.x.mul(vTurn.y)));
+    // Hoist every derivative before Discard() so WGSL uniformity is preserved
+    const gx = dFdx(vUv).toVar();
+    const gy = dFdy(vUv).toVar();
+    const ntXZ = vec2(nt.x, nt.z);
+    const nx = dFdx(ntXZ).toVar();
+    const ny = dFdy(ntXZ).toVar();
+
+    const cl0 = cloudAtG(tClouds, tWeather, uCloudShift, vUv, gx, gy);
+    const d0 = cl0.density;
+    const deep = cl0.deep;
+    If(d0.lessThan(0.2), () => {
+      Discard();
+    });
+
+    const dn = dot(n, uSunDir);
+    const uvShifted = vUv.sub(vec2(uCloudShift, 0.0));
+    const bA = detailAtG(tRelief, nt, uvShifted, 52.0, 32.0, 0.0, gx, gy, nx, ny, charts).a;
+    const bB = detailAtG(tRelief, nt, uvShifted, 194.0, 118.0, 0.5, gx, gy, nx, ny, charts).a;
+    const d = d0.add(bA.sub(0.55).mul(0.26)).add(bB.sub(0.55).mul(0.14));
+    const a0 = smoothstep(0.40, 0.64, d).mul(float(0.5).add(float(0.32).add(deep.mul(0.18)).mul(smoothstep(0.55, 1.05, d))));
+
+    const selfVar = float(0.5)
+      .add(bA.sub(0.5).mul(0.3))
+      .add(bB.sub(0.5).mul(0.2))
+      .add(d.sub(0.55).mul(0.7))
+      .toVar();
+    if (hq) {
+      const east = eastOf(n);
+      const north = cross(n, east);
+      const sT = uSunDir.sub(n.mul(dn));
+      const off = vec2(dot(sT, east).div(max(length(vec2(n.x, n.z)), 0.08)), dot(sT, north).mul(-2.0)).mul(0.004);
+      const cl2 = cloudAtG(tClouds, tWeather, uCloudShift, vUv.add(off), gx, gy);
+      selfVar.addAssign(d0.sub(cl2.density).mul(float(1.2).add(deep.mul(2.4))));
+    }
+    const self = clamp(selfVar, 0.0, 1.0);
+    const lit = smoothstep(-0.16, 0.34, dn.add(0.03));
+    const body = mix(vec3(0.60, 0.68, 0.84).mul(float(1.0).sub(deep.mul(0.22))), vec3(1.0), self);
+    const c = body.mul(sunTint(dn.add(0.05))).mul(lit).mul(0.97).add(vec3(0.020, 0.027, 0.052).mul(lit.oneMinus())).toVar();
+    if (hq) {
+      const li = tLights.sample(vUv).grad(gx.mul(16.0), gy.mul(16.0));
+      c.addAssign(AMBER.mul(li.r).add(WHITE.mul(li.g)).mul(smoothstep(-0.15, 0.05, dn).oneMinus()).mul(0.3));
+    }
+    const a1 = smoothstep(float(1.0).sub(uOpacity), float(1.3).sub(uOpacity.mul(0.3)), a0).mul(min(1.0, uOpacity.mul(3.0)));
+    const a2 = a1.mul(smoothstep(0.0, 0.2, dot(n, normalize(vView))));
+    return vec4(c, a2.mul(mix(0.6, 1.0, lit)));
+  });
+
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+  mat.colorNode = cloudColor();
+
+  const u: CloudUniforms = {
+    sunDir: uSunDir,
+    cloudShift: uCloudShift,
+    opacity: uOpacity,
+  };
+  return Object.assign(mat, { u }) as CloudMaterial;
 }
 
 /**
  * The halo round the limb: a back-face shell. Each pixel works out how close its line of sight passes to the
- * planet (in planet radii, from the camera's position) and glows by the air it crosses there (AIR above): a
+ * planet (in planet radii, from the camera's position) and glows by the air it crosses there (haloAt above): a
  * bright thin line, a fainter wide blue, orange where the sun is setting, a whisper of airglow on the night side.
  */
-export function atmosphereMaterial(shell = 1.1) {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, side: THREE.BackSide, blending: THREE.AdditiveBlending,
-    uniforms: { sunDir: { value: new THREE.Vector3(1, 0, 0) }, shell: { value: shell } },
-    vertexShader: `uniform float shell; varying vec3 vP; varying vec3 vCam;
-      void main(){ float pr = length(position) / shell; vP = position / pr; vCam = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz / pr;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-    fragmentShader: `uniform vec3 sunDir; uniform float shell; varying vec3 vP; varying vec3 vCam;
-      ${AIR}
-      void main(){
-        vec3 rd = normalize(vP - vCam);
-        float t = max(-dot(vCam, rd), 0.0);
-        vec3 p = vCam + rd * t;
-        float b = length(p);
-        float h = max(b - 1.0, 0.0);
-        vec3 c = haloAt(h, dot(p / max(b, 1e-4), sunDir), dot(rd, sunDir));
-        c *= 1.0 - smoothstep((shell - 1.0) * 0.6, shell - 1.0, h);
-        gl_FragColor = vec4(c, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
+export function atmosphereMaterial(shell = 1.1): AtmosphereMaterial {
+  const uSunDir = uniform(new THREE.Vector3(1, 0, 0));
+
+  const pr = length(positionGeometry).div(float(shell));
+  const camLocal = modelWorldMatrixInverse.mul(vec4(cameraPosition, 1.0)).xyz;
+  const vP = varying(positionGeometry.div(pr), 'vAtmoP');
+  const vCam = varying(camLocal.div(pr), 'vAtmoCam');
+
+  const atmoColor = Fn(() => {
+    const rd = normalize(vP.sub(vCam));
+    const t = max(dot(vCam, rd).negate(), 0.0);
+    const p = vCam.add(rd.mul(t));
+    const b = length(p);
+    const h = max(b.sub(1.0), 0.0);
+    const c = haloAt(h, dot(p.div(max(b, 1e-4)), uSunDir), dot(rd, uSunDir));
+    const fade = smoothstep((shell - 1.0) * 0.6, shell - 1.0, h).oneMinus();
+    return c.mul(fade);
   });
+
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.BackSide,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+  });
+  mat.colorNode = atmoColor();
+  mat.opacityNode = float(1.0);
+
+  const u: AtmosphereUniforms = { sunDir: uSunDir };
+  return Object.assign(mat, { u }) as AtmosphereMaterial;
 }

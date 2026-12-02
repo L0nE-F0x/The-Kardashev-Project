@@ -5,10 +5,11 @@
  * sizes, a plainer and bolder one for 64 px and under) and returns every size as a PNG data URL, each scaled down
  * from its master by area averaging (plus a touch of sharpening when small).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import mapUrl from '../../src/content/generated/worldmap.bin?url';
 import { PALETTE } from '../../src/render/palette';
 import { atmosphereMaterial, cloudMaterial, dir, earthMaterial, earthTextures, R } from '../../src/render3d/globe/earth';
+import { probeGpuInfo } from '../../src/render3d/quality';
 import { decodeWorldMap } from '../../src/world/mapData';
 
 const MASTER = 1024;
@@ -35,12 +36,15 @@ interface Globe {
   r: number;
 }
 
-function renderGlobe(look: GlobeLook, tex: ReturnType<typeof earthTextures>, W: number, H: number): Globe {
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
+async function renderGlobe(look: GlobeLook, tex: ReturnType<typeof earthTextures>, W: number, H: number): Promise<Globe> {
+  const probe = await probeGpuInfo();
+  const renderer = new THREE.WebGPURenderer({ antialias: true, alpha: false, forceWebGL: probe.preferForceWebGL });
   renderer.setPixelRatio(1);
   renderer.setSize(MASTER * 2, MASTER * 2, false);
   renderer.setClearColor(0x000000, 1);
   renderer.toneMapping = THREE.NeutralToneMapping;
+  await renderer.init();
+
   const earthMat = earthMaterial(tex, W, H, 'high');
   const cloudMat = cloudMaterial(tex, 'high');
   const atmo = atmosphereMaterial(1.1);
@@ -52,28 +56,37 @@ function renderGlobe(look: GlobeLook, tex: ReturnType<typeof earthTextures>, W: 
   shell.renderOrder = 3;
   scene.add(earth, shell);
   if (look.clouds > 0) scene.add(clouds);
-  cloudMat.uniforms.opacity.value = look.clouds;
-  earthMat.uniforms.nightLights.value = look.lights;
-  earthMat.uniforms.cloudShadow.value = look.clouds > 0 ? 1 : 0;
+  cloudMat.u.opacity.value = look.clouds;
+  earthMat.u.nightLights.value = look.lights;
+  earthMat.u.cloudShadow.value = look.clouds > 0 ? 1 : 0;
   const sunDir = dir(VIEW.lon - look.sunWest, VIEW.lat);
-  for (const m of [earthMat, cloudMat, atmo]) m.uniforms.sunDir.value.copy(sunDir);
-  earthMat.uniforms.cloudShift.value = cloudMat.uniforms.cloudShift.value = 0.31;
+  for (const m of [earthMat, cloudMat, atmo]) m.u.sunDir.value.copy(sunDir);
+  earthMat.u.cloudShift.value = cloudMat.u.cloudShift.value = 0.31;
   // a long lens: the planet nearly flat on, so the continents keep their shapes out to the edge
   const camera = new THREE.PerspectiveCamera(12, 1, 10, 4000);
   const dist = R / look.fill / Math.sin((camera.fov * Math.PI) / 360);
   camera.position.copy(dir(VIEW.lon, VIEW.lat)).multiplyScalar(dist);
   camera.lookAt(0, 0, 0);
-  // twice: a renderer's first frame can miss materials (see logo.ts)
+  // twice: ensure pipelines and resources are fully rendered before reading the canvas
   renderer.render(scene, camera);
   renderer.render(scene, camera);
+  // Read via toDataURL so both WebGPU (where direct 2D drawImage on a WebGPU canvas can read blank) and WebGL2 match
+  const snap = new Image();
+  snap.src = renderer.domElement.toDataURL('image/png');
+  await snap.decode();
   const out = document.createElement('canvas');
   out.width = out.height = MASTER;
   const ctx = out.getContext('2d')!;
   ctx.imageSmoothingQuality = 'high';
   ctx.filter = look.filter;
-  ctx.drawImage(renderer.domElement, 0, 0, MASTER, MASTER);
+  ctx.drawImage(snap, 0, 0, MASTER, MASTER);
+  earth.geometry.dispose();
+  clouds.geometry.dispose();
+  shell.geometry.dispose();
+  earthMat.dispose();
+  cloudMat.dispose();
+  atmo.dispose();
   renderer.dispose();
-  renderer.forceContextLoss();
   const half = (camera.fov * Math.PI) / 360;
   return { canvas: out, r: ((MASTER / 2) * Math.tan(Math.asin(look.fill * Math.sin(half)))) / Math.tan(half) };
 }
@@ -262,9 +275,9 @@ export async function renderIcons(): Promise<Record<string, string>> {
   const lod = lods[1] ?? lods[0];
   const tex = earthTextures(lod);
   // the big sizes: the whole look, a little weather
-  const full = renderGlobe({ sunWest: SUN_WEST.full, clouds: 0.5, fill: 0.9, lights: 1.5, filter: 'saturate(1.12) contrast(1.04)' }, tex, lod.W, lod.H);
+  const full = await renderGlobe({ sunWest: SUN_WEST.full, clouds: 0.5, fill: 0.9, lights: 1.5, filter: 'saturate(1.12) contrast(1.04)' }, tex, lod.W, lod.H);
   // 64 px and under: no weather, more colour, a thinner night, the planet edge to edge with a rim of air
-  const plain = renderGlobe({ sunWest: SUN_WEST.plain, clouds: 0, fill: 0.97, lights: 2.4, filter: 'saturate(1.4) contrast(1.12) brightness(1.08)' }, tex, lod.W, lod.H);
+  const plain = await renderGlobe({ sunWest: SUN_WEST.plain, clouds: 0, fill: 0.97, lights: 2.4, filter: 'saturate(1.4) contrast(1.12) brightness(1.08)' }, tex, lod.W, lod.H);
   const small = bare(plain, 0.1);
   const medium = bare(plain, 0.055);
   const rounded = tile('rounded', full, 0.86);

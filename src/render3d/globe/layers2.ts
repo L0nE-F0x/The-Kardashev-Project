@@ -3,10 +3,9 @@
  * you lay (bright as far as they're laid), cut cables (blinking red, a repair ship on station),
  * your overland fiber, light running along every working link of yours, and cargo ships on the busy lanes.
  */
-import * as THREE from 'three';
-import type { Line2 } from 'three/examples/jsm/lines/Line2.js';
-import type { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { OVER_CLOUDS, softLine, type LineLook } from './soft';
+import * as THREE from 'three/webgpu';
+import type { Line2 } from 'three/addons/lines/webgpu/Line2.js';
+import { OVER_CLOUDS, softLine, type LineLook, type SoftLineNodeMaterial } from './soft';
 import type { Router } from '../../world/routing';
 import type { GameState } from '../../sim/types';
 import { siteDef } from '../../content/sites';
@@ -55,7 +54,7 @@ export function along(pts: THREE.Vector3[], acc: number[], f: number): { p: THRE
 }
 
 /** Take a line off the globe and free it. */
-export function dropLine(group: THREE.Object3D, l: Line2 | THREE.Points) {
+export function dropLine(group: THREE.Object3D, l: Line2 | THREE.Mesh) {
   group.remove(l);
   l.geometry.dispose();
   (l.material as THREE.Material).dispose();
@@ -134,7 +133,7 @@ export class NetworkLayer {
     const blink = Math.sin(this.time * 6) > 0;
     for (const o of this.cables.values()) {
       if (!o.draw.cut) continue;
-      (o.lines[0].material as LineMaterial).color.set(blink ? PALETTE.red3 : PALETTE.red1);
+      (o.lines[0].material as SoftLineNodeMaterial).color.set(blink ? PALETTE.red3 : PALETTE.red1);
     }
     const cutIds = new Set([...this.cables.values()].filter((o) => o.draw.cut).map((o) => o.draw.id));
     for (const id of cutIds) {

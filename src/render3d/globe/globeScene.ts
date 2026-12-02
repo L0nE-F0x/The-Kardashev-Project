@@ -2,7 +2,7 @@
  * The world map: a globe (hover, select, double-click into a campus, the link tool, the tutorial's
  * `site:` targets, the menu tour's cinematic glides, keyboard pan/zoom).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { Game } from '../../game/game';
 import type { PixelPointer } from '../../render/stage';
 import type { Scene3D } from '../stage3d';
@@ -16,14 +16,24 @@ import { subsolar } from '../../world/sun';
 import { siteVisible } from './layerData';
 import { REGIONS } from '../../content/regions';
 import type { GameState, Shipment } from '../../sim/types';
-import { atmosphereMaterial, cloudMaterial, dir, earthMaterial, earthTextures, lonLatOf, R } from './earth';
+import {
+  atmosphereMaterial,
+  cloudMaterial,
+  dir,
+  earthMaterial,
+  earthTextures,
+  lonLatOf,
+  R,
+  type AtmosphereMaterial,
+  type CloudMaterial,
+  type EarthMaterial,
+} from './earth';
 import { disposeObject } from '../kit';
 import { Labels } from './labels';
 import { dropLine, globePath, NetworkLayer, POWER_PULSE } from './layers2';
-import { Line2 } from 'three/examples/jsm/lines/Line2.js';
-import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
-import type { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { lineClock, linePixelRatio, lineRes, OVER_CLOUDS, softLine, softLineMaterial } from './soft';
+import { Line2 } from 'three/addons/lines/webgpu/Line2.js';
+import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
+import { lineClock, linePixelRatio, lineRes, OVER_CLOUDS, softLine, softLineMaterial, type SoftLineNodeMaterial } from './soft';
 import { Aurora, milkyWay, starField, Sun } from './space';
 import { Halos, KIND_COL, makeMarker, planeMesh, shipMesh, truckMesh, type Marker, type MarkerKind } from './markers';
 import { quality } from '../quality';
@@ -43,9 +53,9 @@ export class GlobeScene implements Scene3D {
   readonly camera = new THREE.PerspectiveCamera(32, 1, 0.5, 6000);
   // no FXAA: the globe anti-aliases its own edges (coasts, the limb, lines, stars), and FXAA only made thin lines flicker
   readonly look: Look = { ...defaultLook(), bloom: 0.32, bloomThreshold: 1.0, vignette: 0.34, fxaa: false };
-  private earthMat: THREE.ShaderMaterial;
-  private cloudMat: THREE.ShaderMaterial;
-  private atmo: THREE.ShaderMaterial;
+  private earthMat: EarthMaterial;
+  private cloudMat: CloudMaterial;
+  private atmo: AtmosphereMaterial;
   private sun = new THREE.DirectionalLight(0xfff1dc, 2.4);
   private markers = new Map<string, Marker>();
   private markerRoot = new THREE.Group();
@@ -297,9 +307,9 @@ export class GlobeScene implements Scene3D {
       ss.lat = this.cine.sun[2];
     }
     const sunDir = dir(ss.lon, ss.lat);
-    this.earthMat.uniforms.sunDir.value.copy(sunDir);
-    this.cloudMat.uniforms.sunDir.value.copy(sunDir);
-    this.atmo.uniforms.sunDir.value.copy(sunDir);
+    this.earthMat.u.sunDir.value.copy(sunDir);
+    this.cloudMat.u.sunDir.value.copy(sunDir);
+    this.atmo.u.sunDir.value.copy(sunDir);
     groundSun.value.copy(sunDir);
     this.sun.position.copy(sunDir).multiplyScalar(500);
     this.sunDisc.update(sunDir, this.camera);
@@ -307,32 +317,32 @@ export class GlobeScene implements Scene3D {
     this.aurora?.update(sunDir, this.time, 0.45 + 0.55 * (1 - THREE.MathUtils.smoothstep(this.dist, 90, 260)));
     // the weather drifts east, a turn of the globe in half an hour
     const shift = (this.time / 1800) % 1;
-    this.earthMat.uniforms.cloudShift.value = shift;
-    this.cloudMat.uniforms.cloudShift.value = shift;
-    this.earthMat.uniforms.time.value = this.time % 7200;
+    this.earthMat.u.cloudShift.value = shift;
+    this.cloudMat.u.cloudShift.value = shift;
+    this.earthMat.u.time.value = this.time % 7200;
     // clouds (and their shadows) thin out as you come down to the ground, and in play the map reads through them
     const high = THREE.MathUtils.smoothstep(this.dist, 26, 115);
-    this.cloudMat.uniforms.opacity.value = high * (g.mode === 'title' ? 0.95 : 0.64);
-    this.earthMat.uniforms.cloudShadow.value = high;
+    this.cloudMat.u.opacity.value = high * (g.mode === 'title' ? 0.95 : 0.64);
+    this.earthMat.u.cloudShadow.value = high;
 
     // region hover / selection
     const hov = g.hover?.kind === 'region' ? CODE_BY_REGION[g.hover.id] : -1;
     const sel = g.selection?.kind === 'region' ? CODE_BY_REGION[g.selection.id] : -1;
-    this.earthMat.uniforms.hoverCode.value = hov ?? -1;
-    this.earthMat.uniforms.selCode.value = sel ?? -1;
+    this.earthMat.u.hoverCode.value = hov ?? -1;
+    this.earthMat.u.selCode.value = sel ?? -1;
 
     this.updateMarkers(s);
     this.network.update(s, day, dt, (p, px) => this.screenScale(p, px), (n) => this.facing(n), this.closeUp());
     this.charter.update(s, day, dt, (p, px) => this.screenScale(p, px), (n) => this.facing(n), this.dist < 120);
     this.planet.update(s, dt, (p, px) => this.screenScale(p, px), (n) => this.facing(n), this.dist < 200);
-    this.earthMat.uniforms.tintOn.value = (this.earthMat.uniforms.regionTint.value as THREE.Vector4[]).some((t) => t.w > 0) ? 1 : 0;
+    this.earthMat.u.tintOn.value = this.earthMat.u.regionTint.some((t) => t.w > 0) ? 1 : 0;
     this.updateShips(s, day);
     this.updateLinks(s);
     this.updateChokepoints(s);
     this.updateLabels();
     this.updateToolPreview();
     // stars keep their size on screen whatever the 3D resolution
-    (this.stars.material as THREE.ShaderMaterial).uniforms.pixelRatio.value = g.stage.scale || 1;
+    this.stars.pixelRatio.value = g.stage.scale || 1;
     linePixelRatio.value = g.stage.scale || 1;
   }
 
@@ -494,7 +504,7 @@ export class GlobeScene implements Scene3D {
         e = { obj, line, key };
         this.ships.set(sh.id, e);
       }
-      (e.line.material as LineMaterial).color.set(sh.id === hov ? 0xfde9a4 : sh.mode === 'air' ? 0xd6e2f0 : 0xc9ece6);
+      (e.line.material as SoftLineNodeMaterial).color.set(sh.id === hov ? 0xfde9a4 : sh.mode === 'air' ? 0xd6e2f0 : 0xc9ece6);
       const pos = this.shipPos(sh, t);
       e.obj.visible = !!pos && this.facing(pos.p) > 0.05;
       if (!pos || !e.obj.visible) continue;
