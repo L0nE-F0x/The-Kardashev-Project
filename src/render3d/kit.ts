@@ -181,7 +181,8 @@ export function grainColorMultiplier(k = 0.22): Node<'vec3'> {
  */
 export function withGrain(m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial, k = 0.22): CampusStandardNodeMaterial {
   const cm = toCampusMaterial(m);
-  const base = (cm.colorNode ?? materialColor) as Node<'vec4'>;
+  // Runtime `vec4(...)` widens `vec3` `materialColor` (when `map === null`) to `(rgb, 1.0)` and keeps `vec4` as-is.
+  const base = vec4((cm.colorNode ?? materialColor) as unknown as Node<'vec4'>);
   cm.colorNode = vec4(base.rgb.mul(grainColorMultiplier(k)), base.a);
   cm.needsUpdate = true;
   return cm;

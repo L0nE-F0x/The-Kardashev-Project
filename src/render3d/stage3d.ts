@@ -61,6 +61,7 @@ export class Stage3D implements GameStage {
   private quietUntil = 0;
   private lastStep = 0;
   private timingPending = false;
+  private canTimestamp = false;
   private measureGen = 0;
   private readonly px = new Uint8Array(4);
 
@@ -101,8 +102,12 @@ export class Stage3D implements GameStage {
       };
       await renderer.init();
       installCampusMaterials(renderer);
+      const backend = renderer.backend as unknown as BackendInternals;
+      // WebGPUBackend.init() gates `trackTimestamp` on hasFeature('timestamp-query') while `hasTimestamp`
+      // is hardcoded true; WebGLBackend gates `hasTimestamp` on EXT_disjoint_timer_query(_webgl2).
+      this.canTimestamp = backend.trackTimestamp === true && backend.hasTimestamp === true;
       // Keep timestamp tracking off on normal frames; toggled on only for the single 0.7 s sample frame.
-      (renderer.backend as unknown as BackendInternals).trackTimestamp = false;
+      backend.trackTimestamp = false;
       this.renderer = renderer;
       this.initialized = true;
       this.layout();
@@ -238,7 +243,7 @@ export class Stage3D implements GameStage {
       t >= this.quietUntil &&
       document.visibilityState === 'visible';
 
-    const useTimestamp = measure && backend.hasTimestamp === true;
+    const useTimestamp = measure && this.canTimestamp;
     const useQueueFence = measure && !useTimestamp && backend.isWebGPUBackend === true && !!backend.device?.queue?.onSubmittedWorkDone;
     const glFallback = measure && !useTimestamp && !useQueueFence && backend.isWebGLBackend === true ? backend.gl : undefined;
 
@@ -256,11 +261,13 @@ export class Stage3D implements GameStage {
     this.post.render(dt, quality.bloom ? look : { ...look, bloom: 0 }, Math.max(this.fade, this.arrive * this.arrive), getEra());
 
     if (useTimestamp) {
-      backend.trackTimestamp = false;
       this.timingPending = true;
       const gen = this.measureGen;
-      void this.renderer
-        .resolveTimestampsAsync(THREE.TimestampQuery.RENDER)
+      // Call resolveTimestampsAsync BEFORE disabling trackTimestamp — Backend.resolveTimestampsAsync
+      // checks `this.trackTimestamp` synchronously on entry before starting the async GPU readback.
+      const resolvePromise = this.renderer.resolveTimestampsAsync(THREE.TimestampQuery.RENDER);
+      backend.trackTimestamp = false;
+      void resolvePromise
         .then((ms) => {
           if (gen !== this.measureGen) return;
           this.timingPending = false;

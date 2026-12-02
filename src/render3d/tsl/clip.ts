@@ -17,12 +17,12 @@ import {
   cameraPosition,
   cameraViewMatrix,
   cross,
+  diffuseColor,
   dot,
   float,
   Fn,
   frontFacing,
   length,
-  materialColor,
   materialEmissive,
   materialMetalness,
   materialNormal,
@@ -34,7 +34,6 @@ import {
   select,
   sqrt,
   vec3,
-  vec4,
 } from 'three/tsl';
 import { CampusStandardNodeMaterial, toCampusMaterial } from '../atmosphere';
 
@@ -179,16 +178,19 @@ export function withCutPlane(
 
   cm.maskNode = cutMask;
   // Shadows keep the plain clip without the cap overhang (matches original pieces.ts comment).
-  cm.maskShadowNode = dot(positionWorld, planeUniform.xyz).add(planeUniform.w).greaterThanEqual(0.0);
+  const shadowClip = dot(positionWorld, planeUniform.xyz).add(planeUniform.w).greaterThanEqual(0.0);
+  const prevMaskShadow = cm.maskShadowNode as Node<'bool'> | null;
+  cm.maskShadowNode = prevMaskShadow ? bool(prevMaskShadow).and(shadowClip) : shadowClip;
 
-  // Override diffuse color for cut cap & bare interior (without re-evaluating derivatives).
-  const baseColor = (cm.colorNode ?? materialColor) as Node<'vec4'>;
-  const capColor = mix(baseColor.rgb, vec3(0.4, 0.39, 0.36), 0.55);
-  const bareColor = mix(baseColor.rgb, vec3(0.22, 0.215, 0.21), 0.82);
-  cm.colorNode = vec4(
-    select(cutCapProp, capColor, select(cutBareProp, bareColor, baseColor.rgb)),
-    baseColor.a,
-  );
+  // Apply cut cap & bare interior mix AFTER `vertexColors` / `instanceColor` in `setupDiffuseColor`,
+  // matching legacy `#include <color_fragment>` so vertex-coloured buildings mix toward neutral concrete.
+  const prevDiffuseHook = cm.diffuseColorHook;
+  cm.diffuseColorHook = (builder) => {
+    prevDiffuseHook?.(builder);
+    const capColor = mix(diffuseColor.rgb, vec3(0.4, 0.39, 0.36), 0.55);
+    const bareColor = mix(diffuseColor.rgb, vec3(0.22, 0.215, 0.21), 0.82);
+    diffuseColor.rgb.assign(select(cutCapProp, capColor, select(cutBareProp, bareColor, diffuseColor.rgb)));
+  };
 
   const isCut = cutCapProp.or(cutBareProp);
   const baseRough = cm.roughnessNode ? float(cm.roughnessNode as Node<'float'>) : materialRoughness;

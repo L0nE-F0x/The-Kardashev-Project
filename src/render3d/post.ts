@@ -112,6 +112,11 @@ const _size = new THREE.Vector2();
 const _quadMesh = new THREE.QuadMesh(new THREE.NodeMaterial());
 let _rendererState: THREE.RendererUtils.RendererState | null = null;
 
+type NodeBuilderInternal = NodeBuilder & {
+  getNodeProperties(node: Node): Record<string, unknown>;
+  getSharedContext(): Record<string, unknown>;
+};
+
 /** 1x1 white placeholder texture so AO texture bindings are never null. */
 const WHITE_1X1_TEX = (() => {
   const t = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
@@ -122,6 +127,16 @@ const WHITE_1X1_TEX = (() => {
   t.needsUpdate = true;
   return t;
 })();
+
+/**
+ * Sample a `TextureNode` at mip level 0 without losing `uvNode`: Three 0.187's `PassTextureNode.clone()`
+ * does not copy `uvNode`, so chaining `.sample(u).level(0)` on a `PassTextureNode` drops `u`.
+ */
+function sampleLevel0(tex: TextureNode, sampleUv: Node<'vec2'>): TextureNode {
+  const s = tex.sample(sampleUv);
+  s.levelNode = float(0);
+  return s;
+}
 
 /**
  * GTAONode with two hardening additions:
@@ -140,6 +155,8 @@ class GatedGTAONode extends GTAONode {
   }
 
   override setup(builder: NodeBuilder): Node | null | undefined {
+    const properties = (builder as NodeBuilderInternal).getNodeProperties(this);
+    properties.depthNode = this.depthNode;
     const out = super.setup(builder);
     const internal = this as unknown as {
       _ao?: () => Node;
@@ -180,6 +197,12 @@ class GatedBloomNode extends BloomNode {
         return mix(vec4(0), clean, alpha);
       },
     ) as unknown as BloomNode['highPassFn'];
+  }
+
+  override setup(builder: NodeBuilder): Node | null | undefined {
+    const properties = (builder as NodeBuilderInternal).getNodeProperties(this);
+    properties.inputNode = this.inputNode;
+    return super.setup(builder);
   }
 
   override updateBefore(frame: NodeFrame): boolean | undefined {
@@ -244,7 +267,8 @@ class SeparableBlurNode extends THREE.Node {
     this.rtB = new THREE.RenderTarget(1, 1, hdr);
     this.rtB.texture.name = 'Post.BlurB';
 
-    this.tColor = texture(sceneColorNode.value);
+    // Seed tColor with a valid non-null HalfFloat texture (sceneColorNode.value is null until setup()).
+    this.tColor = texture(this.rtA.texture);
     this._material = new THREE.NodeMaterial();
     this._material.name = 'Post.SeparableBlur';
     this._material.depthTest = false;
@@ -270,7 +294,7 @@ class SeparableBlurNode extends THREE.Node {
     const { tColor, sceneDepthNode, aoTextureNode, uAoK, uDir, uRes, uClip, uDof, uTilt, taps, guard } = this;
 
     const tap = (sampleUv: Node<'vec2'>): Node<'vec4'> =>
-      finite4(tColor.sample(sampleUv).level(float(0)) as unknown as Node<'vec4'>);
+      finite4(sampleLevel0(tColor, sampleUv) as unknown as Node<'vec4'>);
 
     const viewDist = (sampleUv: Node<'vec2'>): Node<'float'> => {
       const d = sceneDepthNode.sample(sampleUv).r;
@@ -342,14 +366,22 @@ class SeparableBlurNode extends THREE.Node {
       });
 
       If(uAoK.greaterThan(0.0), () => {
-        const ao = finiteFloat(aoTextureNode.sample(uvNode).level(float(0)).r, 1.0);
+        const ao = finiteFloat(sampleLevel0(aoTextureNode, uvNode).r, 1.0);
         c.rgb.mulAssign(mix(1.0, ao, uAoK));
       });
 
       return c;
     });
 
-    const sharedCtx = (builder as NodeBuilder & { getSharedContext(): Record<string, unknown> }).getSharedContext();
+    // Register sceneColorNode and aoTextureNode as node properties so RenderPipeline's NodeBuilder
+    // initializes sceneColorNode.value and schedules scenePass (and aoDenoisedRTT) in updateBeforeNodes
+    // BEFORE SeparableBlurNode.updateBefore — even when Frame 1 takes the bypass fast path.
+    const nb = builder as NodeBuilderInternal;
+    const properties = nb.getNodeProperties(this);
+    properties.sceneColorNode = this.sceneColorNode;
+    properties.aoTextureNode = this.aoTextureNode;
+
+    const sharedCtx = nb.getSharedContext();
     this._material.contextNode = context(sharedCtx);
     this._material.fragmentNode = blurFn();
     this._material.needsUpdate = true;
@@ -496,8 +528,8 @@ export class Post {
     const filmFn = Fn(() => {
       const uvNode = uv();
       const readHdr = (sampleUv: Node<'vec2'>): Node<'vec3'> => {
-        const base = finite3(blurOut.sample(sampleUv).level(float(0)).rgb);
-        const glow = finite3(bloomTex.sample(sampleUv).level(float(0)).rgb);
+        const base = finite3(sampleLevel0(blurOut, sampleUv).rgb);
+        const glow = finite3(sampleLevel0(bloomTex, sampleUv).rgb);
         return uBloomOn.greaterThan(0.01).select(base.add(glow), base);
       };
 

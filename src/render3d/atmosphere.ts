@@ -272,6 +272,12 @@ export class CampusStandardNodeMaterial extends THREE.MeshStandardNodeMaterial {
   // Structurally satisfies legacy `THREE.MeshStandardMaterial` annotations in unmigrated piece files.
   readonly isMeshStandardMaterial = true;
   hasClouds = false;
+  /**
+   * Optional post-vertex-color diffuse modifier called at the end of `setupDiffuseColor(builder)`
+   * (after `colorNode` * `vertexColors` * `instanceColor`, before `setupSpecular` / `setupVariants`).
+   * Stored as an instance field (never in `userData`) so `NodeMaterial.copy()` stays JSON-safe.
+   */
+  diffuseColorHook: ((builder: NodeBuilder) => void) | null = null;
 
   static override get type(): string {
     return 'CampusStandardNodeMaterial';
@@ -279,6 +285,11 @@ export class CampusStandardNodeMaterial extends THREE.MeshStandardNodeMaterial {
 
   constructor(parameters?: MeshStandardNodeMaterialParameters) {
     super(parameters);
+  }
+
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    super.setupDiffuseColor(builder);
+    this.diffuseColorHook?.(builder);
   }
 
   override setupVariants(builder: NodeBuilder): void {
@@ -296,14 +307,19 @@ export class CampusStandardNodeMaterial extends THREE.MeshStandardNodeMaterial {
   }
 
   override customProgramCacheKey(): string {
-    const base = super.customProgramCacheKey();
-    return this.hasClouds || this.userData.clouds === true ? `${base}|clouds` : base;
+    let key = super.customProgramCacheKey();
+    if (this.hasClouds || this.userData.clouds === true) key += '|clouds';
+    if (this.diffuseColorHook !== null) key += '|diffuseHook';
+    return key;
   }
 
   override copy(source: THREE.Material): this {
     super.copy(source);
     if ('hasClouds' in source && typeof (source as CampusStandardNodeMaterial).hasClouds === 'boolean') {
       this.hasClouds = (source as CampusStandardNodeMaterial).hasClouds;
+    }
+    if ('diffuseColorHook' in source) {
+      this.diffuseColorHook = (source as CampusStandardNodeMaterial).diffuseColorHook ?? null;
     }
     return this;
   }
@@ -316,6 +332,8 @@ export class CampusStandardNodeMaterial extends THREE.MeshStandardNodeMaterial {
 export class CampusPhysicalNodeMaterial extends THREE.MeshPhysicalNodeMaterial {
   readonly isCampusPhysicalNodeMaterial = true;
   hasClouds = false;
+  /** Optional post-vertex-color diffuse modifier (mirrors `CampusStandardNodeMaterial.diffuseColorHook`). */
+  diffuseColorHook: ((builder: NodeBuilder) => void) | null = null;
 
   static override get type(): string {
     return 'CampusPhysicalNodeMaterial';
@@ -323,6 +341,11 @@ export class CampusPhysicalNodeMaterial extends THREE.MeshPhysicalNodeMaterial {
 
   constructor(parameters?: MeshPhysicalNodeMaterialParameters) {
     super(parameters);
+  }
+
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    super.setupDiffuseColor(builder);
+    this.diffuseColorHook?.(builder);
   }
 
   override setupVariants(builder: NodeBuilder): void {
@@ -357,14 +380,19 @@ export class CampusPhysicalNodeMaterial extends THREE.MeshPhysicalNodeMaterial {
   }
 
   override customProgramCacheKey(): string {
-    const base = super.customProgramCacheKey();
-    return this.hasClouds || this.userData.clouds === true ? `${base}|clouds` : base;
+    let key = super.customProgramCacheKey();
+    if (this.hasClouds || this.userData.clouds === true) key += '|clouds';
+    if (this.diffuseColorHook !== null) key += '|diffuseHook';
+    return key;
   }
 
   override copy(source: THREE.Material): this {
     super.copy(source);
     if ('hasClouds' in source && typeof (source as CampusPhysicalNodeMaterial).hasClouds === 'boolean') {
       this.hasClouds = (source as CampusPhysicalNodeMaterial).hasClouds;
+    }
+    if ('diffuseColorHook' in source) {
+      this.diffuseColorHook = (source as CampusPhysicalNodeMaterial).diffuseColorHook ?? null;
     }
     return this;
   }
@@ -424,8 +452,9 @@ export class LampField {
     this.cam.lookAt(cx, 0, cz);
     this.cam.left = -w / 2; this.cam.right = w / 2; this.cam.top = d / 2; this.cam.bottom = -d / 2;
     this.cam.updateProjectionMatrix();
-    // the camera's up is −z: the texture's v runs from the south edge (z1) to the north edge (z0)
-    atmo.uLampBox.value.set(x0, z1, 1 / w, -1 / d);
+    // the camera's up is −z and TSL normalizes RenderTarget UVs top-down on both WebGPU and WebGL2,
+    // so v = 0 is the north edge (z0) and v = 1 is the south edge (z1)
+    atmo.uLampBox.value.set(x0, z0, 1 / w, 1 / d);
     atmo.uLampTex.value = this.rt.texture;
   }
 
