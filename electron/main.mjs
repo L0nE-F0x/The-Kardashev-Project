@@ -1,13 +1,13 @@
 /**
  * Electron desktop shell for The Kardashev Project (Windows, macOS, Linux & Steam).
  * Serves the bundled `dist/` over an isolated `app://localhost` origin so ES modules, Web Workers,
- * WebGL2, and WebAudio run identically across every operating system without local ports.
+ * WebGPU/WebGL2, and WebAudio run identically across every operating system without local ports.
  */
 import { app, BrowserWindow, ipcMain, Menu, protocol, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createGpuManager } from './gpu.mjs';
+import { applyEngineSwitches, createGpuManager } from './gpu.mjs';
 import { writeSavedFile } from './savefile.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,24 +27,9 @@ const isSteam =
   fs.existsSync(path.join(path.dirname(process.execPath), 'steam_appid.txt'));
 
 // ── Engine switches (must run before `app.whenReady()` spawns the GPU and audio processes) ────────────────
-// Desktop games should play title music on launch without waiting for a browser-tab click gesture.
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-// Never fall back to software SwiftShader because of conservative browser driver blocklists.
-app.commandLine.appendSwitch('ignore-gpu-blocklist');
-app.commandLine.appendSwitch('enable-gpu-rasterization');
-
-if (process.platform === 'linux' && !app.commandLine.hasSwitch('ozone-platform') && !app.commandLine.hasSwitch('ozone-platform-hint')) {
-  // Under Steam / Steam Deck Gamescope, X11/XWayland lets Steam's Shift+Tab overlay hook cleanly;
-  // standalone desktop launches use native Wayland on Wayland compositors (crisp fractional scaling) and X11 on X11.
-  if (isSteam && process.env.DISPLAY && !process.env.KP_WAYLAND) {
-    app.commandLine.appendSwitch('ozone-platform', 'x11');
-  } else {
-    app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
-  }
-}
-
 const gpu = createGpuManager(app.getPath('userData'));
 gpu.applyAtStart(app);
+applyEngineSwitches(app.commandLine, { platform: process.platform, env: process.env, isSteam });
 
 protocol.registerSchemesAsPrivileged([
   {
