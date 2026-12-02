@@ -1,12 +1,34 @@
 /**
  * The 3D look test's shared kit: palette colours, a builder that merges bevelled, hand-painted
- * boxes (and other shapes) into one mesh, and value noise for terrain.
+ * boxes (and other shapes) into one mesh, value noise for terrain, TSL cloud shadows & ground grain,
+ * and scene GPU disposal with WeakMap texture tracking.
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import {
+  cameraPosition,
+  distance,
+  float,
+  Fn,
+  materialColor,
+  mix as tslMix,
+  positionWorld,
+  smoothstep,
+  texture,
+  vec3,
+  vec4,
+} from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { PALETTE, type ColorKey } from '../render/palette';
-import { LAMP_LAYER } from './atmosphere';
+import {
+  CampusStandardNodeMaterial,
+  cloudUniforms,
+  LAMP_LAYER,
+  toCampusMaterial,
+} from './atmosphere';
+
+export { cloudUniforms };
 
 export type Paint = ColorKey | THREE.Color | string;
 
@@ -53,9 +75,9 @@ export function fbm(x: number, y: number, seed = 1, oct = 4) {
 export const smooth = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 // ── cloud shadows ────────────────────────────────────────────────────────────────────────────
-/** Shared by every lit material: soft cloud shadows drifting over the land (sunlight only). */
-export const cloudUniforms = { uCloudTime: { value: 0 }, uCloudK: { value: 0.32 }, uCloudTex: { value: null as THREE.Texture | null } };
-function cloudTexture() {
+let cloudTex: THREE.DataTexture | null = null;
+function cloudTexture(): THREE.DataTexture {
+  if (cloudTex) return cloudTex;
   const n = 256, data = new Uint8Array(n * n * 4);
   for (let y = 0; y < n; y++)
     for (let x = 0; x < n; x++) {
@@ -75,39 +97,24 @@ function cloudTexture() {
       data.set([c, c, c, 255], (y * n + x) * 4);
     }
   const t = new THREE.DataTexture(data, n, n);
+  t.userData.shared = true;
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.magFilter = t.minFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
   t.needsUpdate = true;
+  cloudTex = t;
   return t;
 }
-/** Hook a standard material up to the cloud shadows (chains any existing onBeforeCompile). */
-export function withClouds<M extends THREE.MeshStandardMaterial>(m: M): M {
-  cloudUniforms.uCloudTex.value ??= cloudTexture();
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev?.call(m, sh, r);
-    Object.assign(sh.uniforms, cloudUniforms);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vCloudXZ;')
-      .replace('#include <project_vertex>', `#include <project_vertex>
-        vec4 cwp = vec4(transformed, 1.0);
-        #ifdef USE_INSTANCING
-          cwp = instanceMatrix * cwp;
-        #endif
-        vCloudXZ = (modelMatrix * cwp).xz;`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vCloudXZ; uniform sampler2D uCloudTex; uniform float uCloudTime; uniform float uCloudK;')
-      .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
-        {
-          float cl = texture2D(uCloudTex, vCloudXZ * 0.0042 + vec2(uCloudTime * 0.006, uCloudTime * 0.0022)).r;
-          float sh2 = 1.0 - uCloudK * smoothstep(0.5, 0.66, cl);
-          reflectedLight.directDiffuse *= sh2;
-          reflectedLight.directSpecular *= sh2;
-        }`);
-  };
-  const key = m.customProgramCacheKey?.bind(m);
-  m.customProgramCacheKey = () => (key ? key() : '') + '-clouds';
-  return m;
+
+/**
+ * Hook a standard material up to the drifting TSL cloud shadows (auto-upgrades plain
+ * `MeshStandardMaterial` to `CampusStandardNodeMaterial`).
+ */
+export function withClouds(m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial): CampusStandardNodeMaterial {
+  cloudUniforms.uCloudTex.value = cloudTexture();
+  const cm = toCampusMaterial(m);
+  cm.hasClouds = true;
+  return cm;
 }
 
 // ── ground grain ─────────────────────────────────────────────────────────────────────────────
@@ -143,49 +150,54 @@ export function grainTexture() {
   grainTex.needsUpdate = true;
   return grainTex;
 }
-/** Fine, world-space grain on the ground (dry patches, worn spots), fading with distance. */
-export function withGrain<M extends THREE.MeshStandardMaterial>(m: M, k = 0.22): M {
-  const tex = grainTexture();
-  const prev = m.onBeforeCompile;
-  m.onBeforeCompile = (sh, r) => {
-    prev?.call(m, sh, r);
-    sh.uniforms.uGrain = { value: tex };
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vGrainW;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvGrainW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vGrainW; uniform sampler2D uGrain;')
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          vec2 a = texture2D(uGrain, vGrainW.xz * 0.011).rg;
-          vec2 b = texture2D(uGrain, vGrainW.xz * 0.06 + 0.37).rg;
-          float fade = 1.0 - smoothstep(120.0, 520.0, distance(vGrainW, cameraPosition));
-          float gr = (a.r - 0.5) * 0.9 + (b.g - 0.5) * 0.7;
-          diffuseColor.rgb *= 1.0 + gr * ${k.toFixed(3)} * (0.4 + 0.6 * fade);
-          // dry, paler flecks
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.12, 1.08, 0.92), smoothstep(0.62, 0.8, b.r) * 0.5 * fade);
-          // up close: turf (clumps a few tens of centimetres across, and speckle)
-          float nearK = (1.0 - smoothstep(18.0, 120.0, distance(vGrainW, cameraPosition))) * ${Math.min(1, k * 4).toFixed(3)};
-          float sp = texture2D(uGrain, vGrainW.xz * 0.12 + 0.11).b;
-          float cl = texture2D(uGrain, vGrainW.xz * 0.27 + 0.53).r;
-          diffuseColor.rgb *= 1.0 + ((sp - 0.5) * 0.34 + (cl - 0.5) * 0.4) * nearK;
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.86, 0.95, 0.8), smoothstep(0.55, 0.75, cl) * 0.35 * nearK);
-        }`);
-  };
-  const key = m.customProgramCacheKey?.bind(m);
-  m.customProgramCacheKey = () => (key ? key() : '') + '-grain';
-  return m;
+
+/** TSL world-space ground grain RGB multiplier (exported for terrain/rock material composition). */
+export function grainColorMultiplier(k = 0.22): Node<'vec3'> {
+  const grainNode = texture(grainTexture());
+  const nearScale = Math.min(1, k * 4);
+  return Fn(() => {
+    const xz = positionWorld.xz;
+    const a = grainNode.sample(xz.mul(0.011)).rg;
+    const b = grainNode.sample(xz.mul(0.06).add(0.37)).rg;
+    const dist = distance(positionWorld, cameraPosition);
+    const fade = float(1.0).sub(smoothstep(120.0, 520.0, dist));
+    const gr = a.r.sub(0.5).mul(0.9).add(b.g.sub(0.5).mul(0.7));
+    const m1 = float(1.0).add(gr.mul(k).mul(float(0.4).add(fade.mul(0.6))));
+    // dry, paler flecks
+    const m2 = tslMix(vec3(1.0), vec3(1.12, 1.08, 0.92), smoothstep(0.62, 0.8, b.r).mul(0.5).mul(fade));
+    // up close: turf (clumps a few tens of centimetres across, and speckle)
+    const nearK = float(1.0).sub(smoothstep(18.0, 120.0, dist)).mul(nearScale);
+    const sp = grainNode.sample(xz.mul(0.12).add(0.11)).b;
+    const cl = grainNode.sample(xz.mul(0.27).add(0.53)).r;
+    const m3 = float(1.0).add(sp.sub(0.5).mul(0.34).add(cl.sub(0.5).mul(0.4)).mul(nearK));
+    const m4 = tslMix(vec3(1.0), vec3(0.86, 0.95, 0.8), smoothstep(0.55, 0.75, cl).mul(0.35).mul(nearK));
+    return m2.mul(m4).mul(m1.mul(m3));
+  })() as unknown as Node<'vec3'>;
+}
+
+/**
+ * Fine, world-space grain on the ground (dry patches, worn spots), fading with distance.
+ * Auto-upgrades plain `MeshStandardMaterial` to `CampusStandardNodeMaterial` and composes onto `colorNode`.
+ */
+export function withGrain(m: THREE.MeshStandardMaterial | THREE.MeshStandardNodeMaterial, k = 0.22): CampusStandardNodeMaterial {
+  const cm = toCampusMaterial(m);
+  const base = (cm.colorNode ?? materialColor) as Node<'vec4'>;
+  cm.colorNode = vec4(base.rgb.mul(grainColorMultiplier(k)), base.a);
+  cm.needsUpdate = true;
+  return cm;
 }
 
 // ── materials ────────────────────────────────────────────────────────────────────────────────
 /** The matte vertex-coloured material every code-built piece shares. */
-export const paintMat = withClouds(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88, metalness: 0 }));
+export const paintMat: CampusStandardNodeMaterial = withClouds(
+  new CampusStandardNodeMaterial({ vertexColors: true, roughness: 0.88, metalness: 0 }),
+);
 paintMat.userData.shared = true;
 
 /** Glowing bits (windows, beacons, screens): emissive driven by the time of day. */
-export function glowMat(c: Paint, base = 0.15) {
+export function glowMat(c: Paint, base = 0.15): CampusStandardNodeMaterial {
   // smooth: by day a window mirrors the sky
-  const m = new THREE.MeshStandardMaterial({ color: col(c), emissive: col(c), emissiveIntensity: base, roughness: 0.28 });
+  const m = new CampusStandardNodeMaterial({ color: col(c), emissive: col(c), emissiveIntensity: base, roughness: 0.28 });
   m.userData.glowBase = base;
   m.userData.scope = scope;
   glowMats.push(m);
@@ -362,10 +374,24 @@ export function shadows(o: THREE.Object3D, cast = true, receive = true) {
 const TEX_KEYS = ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'bumpMap', 'lightMap', 'envMap', 'displacementMap'] as const;
 
 /**
+ * Textures owned by a `NodeMaterial` (not stored in `userData`, because `NodeMaterial.copy()` runs
+ * `JSON.parse(JSON.stringify(userData))`). Disposed automatically by `disposeObject`.
+ */
+const ownedTextures = new WeakMap<THREE.Material, THREE.Texture[]>();
+
+/** Associate owned procedural textures with a material so `disposeObject` frees them when the scene ends. */
+export function trackTextures<M extends THREE.Material>(mat: M, ...texs: (THREE.Texture | null | undefined)[]): M {
+  let list = ownedTextures.get(mat);
+  if (!list) ownedTextures.set(mat, (list = []));
+  for (const t of texs) if (t) list.push(t);
+  return mat;
+}
+
+/**
  * Free what a scene built on the GPU when it goes: geometries, materials (their shader programs), their
- * textures (sign canvases, data textures) and shadow maps. Shared things stay: anything marked
- * `userData.shared` (model geometry and materials, cached kit textures, the Earth's textures) and model
- * images (ImageBitmaps the model cache keeps using).
+ * textures (sign canvases, data textures, tracked NodeMaterial textures) and shadow maps. Shared things
+ * stay: anything marked `userData.shared` (model geometry and materials, cached kit textures, the Earth's
+ * textures) and model images (ImageBitmaps the model cache keeps using).
  */
 export function disposeObject(root: THREE.Object3D) {
   const mats = new Set<THREE.Material>(), texs = new Set<THREE.Texture>();
@@ -385,6 +411,9 @@ export function disposeObject(root: THREE.Object3D) {
     if (mat.userData.shared) continue;
     const rec = mat as unknown as Record<string, unknown>;
     for (const k of TEX_KEYS) addTex(rec[k]);
+    const tracked = ownedTextures.get(mat);
+    if (tracked) for (const t of tracked) addTex(t);
+    // TODO(wave2): remove legacy ShaderMaterial.uniforms walk once all ShaderMaterials migrate to NodeMaterial
     const u = (mat as THREE.ShaderMaterial).uniforms;
     if (u) for (const v of Object.values(u)) addTex(v?.value);
     mat.dispose();

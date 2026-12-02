@@ -3,9 +3,12 @@
  * text signs (company names on buildings, in the UI's font) and lathe shapes (cooling towers,
  * tanks, domes).
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import type { Node } from 'three/webgpu';
+import { instancedBufferAttribute, uniform } from 'three/tsl';
 import { col, rng, type Paint } from './kit';
 import type { Env } from './pieces';
+import { createSpriteField, pointSizeToSpriteScale, type SpriteField } from './tsl/sprites';
 
 // ── plumes ───────────────────────────────────────────────────────────────────────────────────
 let puffTex: THREE.Texture | null = null;
@@ -21,6 +24,7 @@ function puffTexture() {
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
   puffTex = new THREE.CanvasTexture(c);
+  puffTex.userData.shared = true;
   return puffTex;
 }
 
@@ -45,26 +49,29 @@ export interface PlumeOpts {
 }
 
 /**
- * A plume of soft puffs rising from a point: steam from a cooling tower or a well, exhaust from a
- * stack. Lit by the time of day (dim and blue at night). `strength` 0..1 thins it out (a plant
- * running at half load, or switched off).
+ * Legacy point-scale uniform (device pixels: height × pixel ratio × 0.9), kept as a TSL `UniformNode`
+ * so both TSL plumes and remaining Wave 1 callers updating `.scale.value` work seamlessly.
  */
-/** Point sizes are in device pixels: the scene sets this from the viewport (height × pixel ratio). */
-export const plumeUniforms = { scale: { value: 600 } };
+export const plumeUniforms = { scale: uniform(600) };
 
+/**
+ * A plume of soft puffs rising from a point: steam from a cooling tower or a well, exhaust from a
+ * stack. Rendered as instanced camera-facing billboard quads (`SpriteNodeMaterial`) so it works on
+ * both WebGPU and WebGL2, and dimmed/tinted by the time of day.
+ */
 export class Plume {
-  readonly obj: THREE.Points;
+  readonly obj: THREE.Mesh;
   strength = 1;
   private age: Float32Array;
   private seeds: Float32Array;
   private o: Required<PlumeOpts>;
-  private mat: THREE.ShaderMaterial;
+  private field: SpriteField;
 
   constructor(opts: PlumeOpts = {}, seed = 1) {
     this.o = { count: 26, life: 7, rise: 2.2, spread: 0.9, size0: 2.2, size1: 7, color: '#f4f1ec', opacity: 0.85, radius: 1, wind: 0.8, ...opts };
     const n = this.o.count;
-    const pos = new Float32Array(n * 3);
-    const extra = new Float32Array(n * 2);
+    const sizes = new Float32Array(n);
+    const alphas = new Float32Array(n);
     this.age = new Float32Array(n);
     this.seeds = new Float32Array(n);
     const r = rng(seed);
@@ -72,37 +79,38 @@ export class Plume {
       this.age[i] = (i / n) * this.o.life;
       this.seeds[i] = r();
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('extra', new THREE.BufferAttribute(extra, 2));
-    this.mat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, fog: true,
-      uniforms: {
-        map: { value: puffTexture() }, color: { value: col(this.o.color).clone() }, opacity: { value: this.o.opacity }, scale: plumeUniforms.scale,
-        fogColor: { value: new THREE.Color() }, fogNear: { value: 1 }, fogFar: { value: 2000 },
-      },
-      vertexShader: `attribute vec2 extra; varying float vA; uniform float scale;
-        #include <fog_pars_vertex>
-        void main(){ vA = extra.y; vec4 mvPosition = modelViewMatrix * vec4(position, 1.0); gl_PointSize = extra.x * scale / -mvPosition.z; gl_Position = projectionMatrix * mvPosition;
-          #include <fog_vertex>
-        }`,
-      fragmentShader: `uniform sampler2D map; uniform vec3 color; uniform float opacity; varying float vA;
-        #include <fog_pars_fragment>
-        void main(){ vec4 t = texture2D(map, gl_PointCoord); gl_FragColor = vec4(color, t.a * opacity * vA);
-          #include <fog_fragment>
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
+
+    const sizeAttr = new THREE.InstancedBufferAttribute(sizes, 1);
+    const scaleNode = pointSizeToSpriteScale(
+      (instancedBufferAttribute(sizeAttr) as unknown as Node<'float'>).mul(plumeUniforms.scale),
+    );
+
+    this.field = createSpriteField({
+      count: n,
+      alphas,
+      sizeAttenuation: true,
+      scaleNode,
+      map: puffTexture(),
+      color: col(this.o.color),
+      opacity: this.o.opacity,
+      depthWrite: false,
+      fog: true,
     });
-    this.obj = new THREE.Points(g, this.mat);
+    this.field.geometry.setAttribute('aPlumeSize', sizeAttr);
+    this.sizeAttr = sizeAttr;
+
+    this.obj = this.field.mesh;
     this.obj.frustumCulled = false;
     this.obj.renderOrder = 5;
   }
 
+  private readonly sizeAttr: THREE.InstancedBufferAttribute;
+
   update(e: Env) {
     const o = this.o;
-    const pos = this.obj.geometry.attributes.position as THREE.BufferAttribute;
-    const ex = this.obj.geometry.attributes.extra as THREE.BufferAttribute;
+    const pos = this.field.posAttr;
+    const sz = this.sizeAttr;
+    const al = this.field.alphaAttr!;
     for (let i = 0; i < o.count; i++) {
       this.age[i] += e.dt;
       if (this.age[i] > o.life) { this.age[i] -= o.life; this.seeds[i] = (this.seeds[i] * 9301 + 0.49297) % 1; }
@@ -113,15 +121,17 @@ export class Plume {
       const lift = o.rise * this.age[i] * (1 - t * 0.35);
       pos.setXYZ(i, Math.cos(a) * rr + o.wind * this.age[i] + Math.sin(e.t * 0.4 + s * 6) * o.spread * t, lift, Math.sin(a) * rr + Math.cos(e.t * 0.3 + s * 9) * o.spread * t);
       const fadeIn = Math.min(1, t * 6);
-      ex.setXY(i, o.size0 + (o.size1 - o.size0) * t, fadeIn * (1 - t) * this.strength);
+      sz.setX(i, o.size0 + (o.size1 - o.size0) * t);
+      al.setX(i, fadeIn * (1 - t) * this.strength);
     }
     pos.needsUpdate = true;
-    ex.needsUpdate = true;
+    sz.needsUpdate = true;
+    al.needsUpdate = true;
     // dim and cool at night; through sunset and dusk a dim warm grey (the plume is not lit by the scene: left white
     // it was the brightest thing in the picture when the sun was low)
     const k = (a: number, b: number, v: number) => Math.min(1, Math.max(0, (v - a) / (b - a)));
     const dusk = k(0.015, 0.11, e.night) * (1 - k(0.5, 0.85, e.night));
-    this.mat.uniforms.color.value.copy(col(this.o.color)).lerp(col('#6a7090'), e.night * 0.75).lerp(col('#b9a39a'), dusk * 0.8);
+    this.field.colorUniform.value.copy(col(this.o.color)).lerp(col('#6a7090'), e.night * 0.75).lerp(col('#b9a39a'), dusk * 0.8);
   }
 }
 

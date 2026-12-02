@@ -22,7 +22,7 @@ import { OrbitScene3D } from './render3d/orbit/orbitScene';
 import { SystemScene3D } from './render3d/system/systemScene';
 import { loadModels, PEOPLE, SCENERY } from './render3d/models';
 import { loadSettings } from './save/settings';
-import { quality, resolveQuality, setOnStrongGpu, setQuality } from './render3d/quality';
+import { probeGpuInfo, quality, resolveQuality, setOnStrongGpu, setQuality } from './render3d/quality';
 import { gpuStatus, isDesktopApp } from './platform/platform';
 import { warmPortraits } from './render3d/portraits/portraits';
 import { musicUnlocked, prewarmMusic } from './audio/music';
@@ -41,13 +41,18 @@ async function boot() {
   // the drum kits are made in a worker on another core while the world builds (no audio is opened yet)
   prewarmMusic();
   // the app may have been started on the stronger graphics card: Auto detail then means High
-  setOnStrongGpu(!!(await gpuStatus())?.active);
+  const [gpu] = await Promise.all([gpuStatus(), probeGpuInfo()]);
+  setOnStrongGpu(!!gpu?.active);
   const q0 = loadSettings().quality3d;
   setQuality(resolveQuality(q0), (q0 ?? 'auto') === 'auto');
   // handy in the console while tuning (the live detail level the stage and scenes read)
   (window as unknown as { quality3d: typeof quality }).quality3d = quality;
   const stage = new Stage3D(host);
-  const [buf] = await Promise.all([(await fetch(mapUrl)).arrayBuffer(), loadModels([...ACT1_MODELS, ...PEOPLE])]);
+  const [buf] = await Promise.all([
+    fetch(mapUrl).then((r) => r.arrayBuffer()),
+    stage.init(),
+    loadModels([...ACT1_MODELS, ...PEOPLE]),
+  ]);
   const lods = decodeWorldMap(buf);
   const router = new Router(lods[0]);
   const game: Game = new Game(stage, { lods, router }, {
@@ -68,8 +73,8 @@ async function boot() {
   });
   game.showMenu();
   render(h(App, { game }), document.getElementById('ui')!);
-  // the portrait studio compiles its shaders once (about half a second): pay that while the loading screen is up
-  warmPortraits();
+  // the portrait studio initializes and compiles its shaders once: pay that while the loading screen is up
+  await warmPortraits();
   // the desktop app runs with autoplay enabled: open the audio behind the loading screen so the title music and
   // ambience start right as the menu appears, without waiting for a click
   if (isDesktopApp) {

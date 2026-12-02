@@ -76,10 +76,17 @@ export default defineConfig({
   ],
   build: {
     target: 'es2022',
-    chunkSizeWarningLimit: 1800,
+    chunkSizeWarningLimit: 3000,
     outDir: OUT,
-    rollupOptions: {
+    rolldownOptions: {
       input: SITE ? { main: 'index.html' } : { play: 'play/index.html' },
+      output: SITE
+        ? undefined
+        : {
+            codeSplitting: {
+              groups: [{ name: 'three', test: /[\\/]node_modules[\\/]three[\\/]/ }],
+            },
+          },
     },
   },
   // fixed address: the desktop app's dev mode (electron/dev.mjs) points here

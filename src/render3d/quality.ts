@@ -36,13 +36,21 @@ const PRESETS: Record<QualityLevel, Omit<Quality, 'adaptive'>> = {
 
 export const quality: Quality = { ...PRESETS.high, adaptive: false };
 
-/** The GPU's name from WebGL2's debug extension (Chromium/Electron reports the real adapter across OSes). */
-function gpuName(): string {
+let cachedWebglName: string | undefined;
+
+/**
+ * The GPU's name from WebGL2's debug extension (Chromium/Electron reports the real adapter model name
+ * across OSes even under `--use-angle=vulkan`, whereas WebGPU `GPUAdapterInfo.description` is redacted).
+ */
+export function gpuName(): string {
+  if (cachedWebglName !== undefined) return cachedWebglName;
+  if (typeof document === 'undefined') return '';
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
     const ext = gl?.getExtension('WEBGL_debug_renderer_info');
     const name = gl && ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
     gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    cachedWebglName = name;
     return name;
   } catch {
     return '';
@@ -63,6 +71,61 @@ export const strongGpu = (name: string) =>
   !softwareGpu(name) &&
   /nvidia|geforce|quadro|rtx|radeon(\(tm\))?\s*(rx|pro|ai\s*pro|vii|[789]\d0m|80[56]0s)|\barc(\(tm\))?\s+([abce]\d{3}|\d{3}v)|apple\s+m([2-9]|\d\d)|apple\s+m1\s+(pro|max|ultra)/i.test(name);
 
+export interface GpuProbeInfo {
+  /** Whether `navigator.gpu.requestAdapter()` returned an adapter. */
+  webgpuAvailable: boolean;
+  /** Whether the WebGPU adapter is a CPU/software fallback (e.g. SwiftShader). */
+  webgpuFallback: boolean;
+  /** Unmasked WebGL2 renderer string (empty in Node/headless without WebGL). */
+  webglName: string;
+  /** Whether WebGL2 reports a software renderer. */
+  webglSoftware: boolean;
+  /**
+   * True when WebGPU returned a software fallback adapter while WebGL2 is hardware-accelerated:
+   * pass `forceWebGL: true` to `WebGPURenderer` so users are not trapped on SwiftShader WebGPU.
+   */
+  preferForceWebGL: boolean;
+}
+
+let gpuProbePromise: Promise<GpuProbeInfo> | null = null;
+let cachedProbe: GpuProbeInfo | null = null;
+
+/**
+ * Probe WebGPU adapter availability & fallback status alongside the WebGL2 renderer name.
+ * Cached after the first call so `main.ts` and `Stage3D.init()` share one probe.
+ */
+export function probeGpuInfo(): Promise<GpuProbeInfo> {
+  if (gpuProbePromise) return gpuProbePromise;
+  gpuProbePromise = (async (): Promise<GpuProbeInfo> => {
+    const webglName = gpuName();
+    const webglSoftware = softwareGpu(webglName);
+    let webgpuAvailable = false;
+    let webgpuFallback = false;
+
+    if (typeof navigator !== 'undefined' && navigator.gpu) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        if (adapter) {
+          webgpuAvailable = true;
+          const info = adapter.info ?? (await adapter.requestAdapterInfo?.().catch(() => undefined));
+          webgpuFallback =
+            adapter.isFallbackAdapter === true ||
+            info?.isFallbackAdapter === true ||
+            softwareGpu(info?.description ?? '') ||
+            softwareGpu(info?.device ?? '');
+        }
+      } catch {
+        webgpuAvailable = false;
+      }
+    }
+
+    const preferForceWebGL = webgpuAvailable && webgpuFallback && webglName !== '' && !webglSoftware;
+    cachedProbe = { webgpuAvailable, webgpuFallback, webglName, webglSoftware, preferForceWebGL };
+    return cachedProbe;
+  })();
+  return gpuProbePromise;
+}
+
 let onStrongGpu = false;
 /** The app was started on the stronger graphics card (Settings → Display → Graphics card): Auto then means High. */
 export function setOnStrongGpu(v: boolean) {
@@ -76,7 +139,7 @@ export function setOnStrongGpu(v: boolean) {
 export function resolveQuality(setting: 'auto' | QualityLevel | undefined): QualityLevel {
   if (setting && setting !== 'auto') return setting;
   const name = gpuName();
-  if (softwareGpu(name)) return 'low';
+  if (softwareGpu(name) || (cachedProbe?.webgpuFallback && !cachedProbe.preferForceWebGL && !name)) return 'low';
   return onStrongGpu || strongGpu(name) ? 'high' : 'medium';
 }
 

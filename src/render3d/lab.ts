@@ -9,9 +9,11 @@
  *
  * Console: lab.show({ piece, set, tier, w, d, progress, alt, az, backdrop, yaw, pitch, dist, brand, label, variant })
  */
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { installCampusMaterials } from './atmosphere';
 import { Post, defaultLook, type Look } from './post';
+import { probeGpuInfo } from './quality';
 import { loadModels, PEOPLE, person } from './models';
 import { buildGround, type Backdrop } from './campus/ground';
 import { CampusSky } from './campus/sky';
@@ -32,17 +34,25 @@ interface LabOpts {
   space?: number; habitat?: number; asteroid?: string;
 }
 
-const renderer = new THREE.WebGLRenderer({ antialias: false });
-renderer.toneMapping = THREE.NeutralToneMapping;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFShadowMap;
-renderer.localClippingEnabled = true;
-renderer.setPixelRatio(Math.min(2, devicePixelRatio));
-renderer.setSize(innerWidth, innerHeight);
-document.body.append(renderer.domElement);
+const canvas = document.createElement('canvas');
+document.body.append(canvas);
+let renderer!: THREE.WebGPURenderer;
 const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 1, 6000);
-const controls = new OrbitControls(camera, renderer.domElement);
+const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
+
+async function initRenderer() {
+  const probe = await probeGpuInfo();
+  renderer = new THREE.WebGPURenderer({ canvas, antialias: false, forceWebGL: probe.preferForceWebGL });
+  renderer.toneMapping = THREE.NoToneMapping;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  await renderer.init();
+  installCampusMaterials(renderer);
+  renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+  renderer.setSize(innerWidth, innerHeight);
+  plumeUniforms.scale.value = innerHeight * renderer.getPixelRatio() * 0.9;
+}
 
 let scene = new THREE.Scene();
 let post: Post | null = null;
@@ -151,13 +161,13 @@ function frame(now: number) {
 }
 
 addEventListener('resize', () => {
+  if (!renderer) return;
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   post?.resize();
   plumeUniforms.scale.value = innerHeight * renderer.getPixelRatio() * 0.9;
 });
-plumeUniforms.scale.value = innerHeight * renderer.getPixelRatio() * 0.9;
 camera.aspect = innerWidth / innerHeight;
 camera.updateProjectionMatrix();
 
@@ -172,4 +182,6 @@ const first: LabOpts = {
   space: num('space'), habitat: num('habitat'), asteroid: q.get('asteroid') ?? undefined,
 };
 Object.assign(window, { lab: { show, scene: () => scene, camera, controls } });
-show(first).then(() => { (window as unknown as { labReady: boolean }).labReady = true; requestAnimationFrame(frame); });
+initRenderer()
+  .then(() => show(first))
+  .then(() => { (window as unknown as { labReady: boolean }).labReady = true; requestAnimationFrame(frame); });

@@ -1,15 +1,65 @@
 /**
- * The picture's look, per scene. One scene render (HDR, with its depth) feeds everything:
- * ambient occlusion from the depth buffer, depth of field (the miniature read: sharp where the camera looks, soft
- * before and behind it), bloom for lights, then the "film": exposure, a tone curve, a grade (the era's tint,
- * contrast, vignette, the stage fade, a whisper of grain so gradients don't band) and a light sharpen.
+ * The picture's look, per scene, built on Three.js `RenderPipeline` + TSL (WebGPU + WebGL2 fallback).
+ *
+ * One scene render (`pass()`, HDR + depth, optional MSAA) feeds everything:
+ * - half-resolution GTAO (`ao` + `denoise`) from depth (High preset + `wantsAO` only);
+ * - separable depth-of-field / tilt-shift blur + AO composite + bit-level `finite3` NaN guard;
+ * - half-resolution 5-mip bloom (`BloomNode` with NaN-sanitized high-pass);
+ * - film pass (luminance-clamped sharpen, exposure, Neutral or ACES Filmic tone curve, sRGB transfer,
+ *   era grade, S-curve contrast, vignette, dithering grain, stage fade);
+ * - FXAA on medium/low (when MSAA is off and `look.fxaa !== false`).
  */
-import * as THREE from 'three';
-import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { FXAAPass } from 'three/examples/jsm/postprocessing/FXAAPass.js';
+import * as THREE from 'three/webgpu';
+import type {
+  Node,
+  NodeBuilder,
+  NodeFrame,
+  PassNode,
+  RTTNode,
+  TextureNode,
+  UniformNode,
+} from 'three/webgpu';
+import {
+  abs,
+  acesFilmicToneMapping,
+  clamp,
+  context,
+  convertToTexture,
+  dot,
+  exp,
+  float,
+  Fn,
+  fract,
+  If,
+  int,
+  length,
+  Loop,
+  luminance,
+  max,
+  min,
+  mix,
+  neutralToneMapping,
+  pass,
+  passTexture,
+  perspectiveDepthToViewZ,
+  screenCoordinate,
+  select,
+  sin,
+  smoothstep,
+  sRGBTransferOETF,
+  texture,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import GTAONode from 'three/addons/tsl/display/GTAONode.js';
+import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
+import BloomNode from 'three/addons/tsl/display/BloomNode.js';
+import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { quality } from './quality';
+import { finite3, finite4, finiteFloat } from './tsl/math';
 
 /** What a scene wants from the post pipeline (it may change these every frame). */
 export interface Look {
@@ -46,72 +96,6 @@ export interface Look {
 
 export const defaultLook = (): Look => ({ ao: false, tilt: 0, focus: 0.45, bloom: 0.2, bloomThreshold: 1.4, vignette: 0.3 });
 
-const quadVS = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
-
-/**
- * A separable blur (run across, then down) whose radius comes from the depth buffer (`dof`) or from the screen band
- * (`tilt`); the first run also lays the ambient occlusion in.
- */
-const BLUR_FS = /* glsl */ `
-uniform sampler2D tColor; uniform sampler2D tDepth; uniform sampler2D tAO;
-uniform float aoK; uniform vec2 dir; uniform vec2 res; uniform vec2 clip;
-// x: focus distance, y: 1 / (the sharp range in world units), z: the most blur in pixels, w: on
-uniform vec4 dof;
-// x: strength, y: focus (0 bottom .. 1 top)
-uniform vec2 tilt;
-varying vec2 vUv;
-// a colour that can be trusted: one non-finite pixel (NaN or Inf, from any shader or a driver's quirk) would be
-// smeared over every pixel the blur reaches. (Lookups at level 0: the taps sit in branches that differ per pixel,
-// where implicit derivatives are undefined.)
-// (tested on the bits: a fast-math compiler may fold a float comparison as if NaN couldn't happen)
-bool finite3(vec3 c) { uvec3 e = floatBitsToUint(c) & 0x7f800000u; return all(notEqual(e, uvec3(0x7f800000u))); }
-vec4 fin(vec4 c) { return finite3(c.rgb) ? c : vec4(0.0, 0.0, 0.0, 1.0); }
-vec4 tap(vec2 uv) { return fin(textureLod(tColor, uv, 0.0)); }
-float viewDist(vec2 uv) { float d = textureLod(tDepth, uv, 0.0).x; return clip.x * clip.y / (clip.y - d * (clip.y - clip.x)); }
-float coc(float z) {
-  // the sky stays crisp (its stars and the sun's disc are points)
-  if (z > clip.y * 0.9) return 0.0;
-  return smoothstep(1.0, 3.4, abs(z - dof.x) * dof.y) * dof.z;
-}
-void main() {
-  vec4 c = tap(vUv);
-  if (dof.w > 0.5) {
-    float z0 = viewDist(vUv);
-    float r0 = coc(z0);
-    if (r0 > 0.4) {
-      vec3 sum = c.rgb; float ws = 1.0;
-      for (int i = 1; i <= TAPS; i++) {
-        float w0 = exp(-float(i * i) / (float(TAPS * TAPS) * 0.25));
-        for (int s = -1; s <= 1; s += 2) {
-          vec2 uv = vUv + dir * (float(i * s) * r0 / float(TAPS)) / res;
-          #if GUARD == 1
-            // something sharp in front keeps its edge: it doesn't smear over the blur behind it
-            float zs = viewDist(uv);
-            float w = w0 * (zs < z0 ? clamp(coc(zs) / r0, 0.0, 1.0) : 1.0);
-          #else
-            float w = w0;
-          #endif
-          sum += tap(uv).rgb * w; ws += w;
-        }
-      }
-      c.rgb = sum / ws;
-    }
-  } else if (tilt.x > 0.01) {
-    float k = smoothstep(0.16, 0.56, abs(vUv.y - tilt.y)) * tilt.x;
-    if (k > 0.01) {
-      vec4 sum = vec4(0.0); float ws = 0.0;
-      for (int i = -6; i <= 6; i++) { float w = exp(-float(i * i) / 16.0); sum += tap(vUv + dir * float(i) * k / res) * w; ws += w; }
-      c = sum / ws;
-    }
-  }
-  if (aoK > 0.0) {
-    float ao = textureLod(tAO, vUv, 0.0).r;
-    if ((floatBitsToUint(ao) & 0x7f800000u) == 0x7f800000u) ao = 1.0;
-    c.rgb *= mix(1.0, ao, aoK);
-  }
-  gl_FragColor = c;
-}`;
-
 /**
  * The eras' grades (the pixel game re-tints its palette per era): Smog & Silicon a little grey and
  * hazy, Grid Rush neutral, Solarpunk Bloom lush and warm, Orbital Dawn clean and cool, Swarmlight gold.
@@ -124,203 +108,543 @@ export const ERA_GRADES: { tint: [number, number, number]; sat: number; lift: nu
   { tint: [1.06, 1.01, 0.92], sat: 1.08, lift: 0.01 },
 ];
 
-/** Exposure, tone curve, display encoding, then the grade. */
-const FILM_FS = /* glsl */ `
-uniform sampler2D tColor; uniform vec2 res;
-uniform float exposure; uniform int tone; uniform float sharpen; uniform float contrast;
-uniform float vignette; uniform float fade; uniform vec3 fadeColor; uniform vec3 tint; uniform float sat; uniform float lift;
-varying vec2 vUv;
-#include <tonemapping_pars_fragment>
-vec3 develop(vec3 hdr) {
-  hdr = max(hdr, 0.0) * exposure;
-  vec3 c = clamp(tone == 1 ? ACESFilmicToneMapping(hdr) : NeutralToneMapping(hdr), 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-}
-void main(){
-  vec3 hdr = texture2D(tColor, vUv).rgb;
-  if (sharpen > 0.0) {
-    // sharpen the brightness before the picture is developed, never past the neighbourhood's own range (crisp
-    // edges, no halos)
-    vec2 px = 1.0 / res;
-    const vec3 W = vec3(0.299, 0.587, 0.114);
-    float l0 = dot(hdr, W);
-    float a = dot(texture2D(tColor, vUv + vec2(px.x, 0.0)).rgb, W), b = dot(texture2D(tColor, vUv - vec2(px.x, 0.0)).rgb, W);
-    float u = dot(texture2D(tColor, vUv + vec2(0.0, px.y)).rgb, W), d = dot(texture2D(tColor, vUv - vec2(0.0, px.y)).rgb, W);
-    float lo = min(l0, min(min(a, b), min(u, d))), hi = max(l0, max(max(a, b), max(u, d)));
-    hdr *= clamp(l0 + (l0 - (a + b + u + d) * 0.25) * sharpen * 1.6, lo, hi) / max(l0, 1e-4);
+const _size = new THREE.Vector2();
+const _quadMesh = new THREE.QuadMesh(new THREE.NodeMaterial());
+let _rendererState: THREE.RendererUtils.RendererState | null = null;
+
+/** 1x1 white placeholder texture so AO texture bindings are never null. */
+const WHITE_1X1_TEX = (() => {
+  const t = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  t.userData.shared = true;
+  t.minFilter = THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  return t;
+})();
+
+/**
+ * GTAONode with two hardening additions:
+ * 1. `enabled` gate so scenes with `look.ao === false` skip the AO pass at zero GPU cost.
+ * 2. Bit-level `finiteFloat(..., 1.0)` guard on the AO fragment output because Three 0.187's
+ *    `GTAONode` calls `acos(cosHorizons)` without clamping `cosHorizons` to `[-1, 1]`, which can
+ *    emit NaN at grazing silhouettes and spread into dark blots through the denoiser.
+ */
+class GatedGTAONode extends GTAONode {
+  enabled = true;
+
+  constructor(depthNode: Node, camera: THREE.Camera) {
+    // Runtime GTAONode explicitly supports `normalNode === null` (reconstructs normals via getNormalFromDepth);
+    // `@types/three` omits `| null` on the parameter type.
+    super(depthNode, null as unknown as Node, camera);
   }
-  vec3 c = develop(hdr);
-  float l = dot(c, vec3(0.299, 0.587, 0.114));
-  c = mix(vec3(l), c, sat) * tint + lift;
-  c = mix(c, c * c * (3.0 - 2.0 * c), contrast);
-  vec2 p = vUv - 0.5; p.x *= 1.2;
-  c *= 1.0 - vignette * smoothstep(0.25, 0.85, length(p));
-  c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 160.0;
-  c = mix(c, fadeColor, fade);
-  gl_FragColor = vec4(c, 1.0);
-}`;
+
+  override setup(builder: NodeBuilder): Node | null | undefined {
+    const out = super.setup(builder);
+    const internal = this as unknown as {
+      _ao?: () => Node;
+      _material?: THREE.NodeMaterial;
+    };
+    if (internal._ao) {
+      const rawAo = internal._ao;
+      internal._ao = () => finiteFloat(rawAo() as unknown as Node<'float'>, 1.0);
+      if (internal._material) {
+        internal._material.fragmentNode = internal._ao();
+        internal._material.needsUpdate = true;
+      }
+    }
+    return out;
+  }
+
+  override updateBefore(frame: NodeFrame): boolean | undefined {
+    if (!this.enabled) return undefined;
+    super.updateBefore(frame);
+    return undefined;
+  }
+}
+
+/**
+ * BloomNode that:
+ * 1. Short-circuits all 12 render passes when `strength <= 0.01` (zero cost when disabled).
+ * 2. Uses a NaN/Inf-sanitized high-pass filter (`finite4`) so a single non-finite pixel never
+ *    blooms into a flashing square across the 5 blur mips.
+ */
+class GatedBloomNode extends BloomNode {
+  constructor(inputNode: Node<'vec4'>, strength: number, radius: number, threshold: number) {
+    super(inputNode, strength, radius, threshold);
+    this.highPassFn = Fn(
+      ({ input, threshold: th, smoothWidth }: { input: Node<'vec4'>; threshold: UniformNode<'float'>; smoothWidth: UniformNode<'float'> }) => {
+        const clean = finite4(input, vec4(0, 0, 0, 0));
+        const v = luminance(clean.rgb);
+        const alpha = smoothstep(th, th.add(smoothWidth), v);
+        return mix(vec4(0), clean, alpha);
+      },
+    ) as unknown as BloomNode['highPassFn'];
+  }
+
+  override updateBefore(frame: NodeFrame): boolean | undefined {
+    if (this.strength.value <= 0.01) return undefined;
+    super.updateBefore(frame);
+    return undefined;
+  }
+}
+
+/**
+ * Separable 2-pass blur (horizontal, then vertical) matching legacy `BLUR_FS` 1:1:
+ * - Depth-of-field from the scene's depth buffer (`perspectiveDepthToViewZ`), keeping the sky crisp
+ *   (`z > far * 0.9`), with optional foreground edge guard on High (`TAPS = 6, GUARD = 1`) and fast
+ *   4-tap blur below (`TAPS = 4, GUARD = 0`).
+ * - Screen-space tilt-shift blur band when `dof` is off and `tilt > 0.01`.
+ * - Composites denoised half-res ambient occlusion on the first pass (`aoK`).
+ * - Sanitizes every color tap and AO read with bit-level `finite4`/`finiteFloat`.
+ * - Bypasses both passes completely (zero GPU work) when neither AO nor blur is active.
+ */
+class SeparableBlurNode extends THREE.Node {
+  // Public node references ensure NodeBuilder executes scenePass and aoTextureNode before this node.
+  readonly sceneColorNode: TextureNode;
+  readonly sceneDepthNode: TextureNode;
+  readonly aoTextureNode: TextureNode;
+
+  readonly uAoK: UniformNode<'float'> = uniform(0);
+  readonly uDir: UniformNode<'vec2'> = uniform(new THREE.Vector2(1, 0));
+  readonly uRes: UniformNode<'vec2'> = uniform(new THREE.Vector2(1, 1));
+  readonly uClip: UniformNode<'vec2'> = uniform(new THREE.Vector2(1, 1000));
+  readonly uDof: UniformNode<'vec4'> = uniform(new THREE.Vector4(0, 0, 0, 0));
+  readonly uTilt: UniformNode<'vec2'> = uniform(new THREE.Vector2(0, 0.45));
+
+  aoActive = false;
+  blurry = false;
+
+  private readonly taps: number;
+  private readonly guard: boolean;
+  private readonly rtA: THREE.RenderTarget;
+  private readonly rtB: THREE.RenderTarget;
+  private readonly tColor: TextureNode;
+  private readonly _material: THREE.NodeMaterial;
+  private readonly _outputTextureNode: TextureNode;
+
+  constructor(sceneColorNode: TextureNode, sceneDepthNode: TextureNode, aoTextureNode: TextureNode, highQuality: boolean) {
+    super('vec4');
+    this.sceneColorNode = sceneColorNode;
+    this.sceneDepthNode = sceneDepthNode;
+    this.aoTextureNode = aoTextureNode;
+    this.taps = highQuality ? 6 : 4;
+    this.guard = highQuality;
+    this.updateBeforeType = THREE.NodeUpdateType.FRAME;
+
+    const hdr = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      generateMipmaps: false,
+      depthBuffer: false,
+    };
+    this.rtA = new THREE.RenderTarget(1, 1, hdr);
+    this.rtA.texture.name = 'Post.BlurA';
+    this.rtB = new THREE.RenderTarget(1, 1, hdr);
+    this.rtB.texture.name = 'Post.BlurB';
+
+    this.tColor = texture(sceneColorNode.value);
+    this._material = new THREE.NodeMaterial();
+    this._material.name = 'Post.SeparableBlur';
+    this._material.depthTest = false;
+    this._material.depthWrite = false;
+
+    this._outputTextureNode = passTexture(this as unknown as PassNode, this.rtA.texture);
+  }
+
+  getTextureNode(): TextureNode {
+    return this._outputTextureNode;
+  }
+
+  setSize(width: number, height: number): void {
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    this.rtA.setSize(w, h);
+    this.rtB.setSize(w, h);
+    this.uRes.value.set(w, h);
+  }
+
+  override setup(builder: NodeBuilder): Node {
+    const uvNode = uv();
+    const { tColor, sceneDepthNode, aoTextureNode, uAoK, uDir, uRes, uClip, uDof, uTilt, taps, guard } = this;
+
+    const tap = (sampleUv: Node<'vec2'>): Node<'vec4'> =>
+      finite4(tColor.sample(sampleUv).level(float(0)) as unknown as Node<'vec4'>);
+
+    const viewDist = (sampleUv: Node<'vec2'>): Node<'float'> => {
+      const d = sceneDepthNode.sample(sampleUv).r;
+      return perspectiveDepthToViewZ(d, uClip.x, uClip.y).negate();
+    };
+
+    const coc = (z: Node<'float'>): Node<'float'> =>
+      z.greaterThan(uClip.y.mul(0.9)).select(
+        float(0.0),
+        smoothstep(1.0, 3.4, abs(z.sub(uDof.x)).mul(uDof.y)).mul(uDof.z),
+      );
+
+    const invTaps = 1 / taps;
+    const gaussDenom = taps * taps * 0.25;
+
+    const blurFn = Fn(() => {
+      const c = tap(uvNode).toVar();
+
+      If(uDof.w.greaterThan(0.5), () => {
+        const z0 = viewDist(uvNode).toConst();
+        const r0 = coc(z0).toConst();
+        If(r0.greaterThan(0.4), () => {
+          const sum = c.rgb.toVar();
+          const ws = float(1.0).toVar();
+          const safeR0 = max(r0, 1e-4);
+
+          Loop({ start: int(1), end: int(taps), type: 'int', condition: '<=' }, ({ i }) => {
+            const fi = float(i);
+            const w0 = exp(fi.mul(fi).negate().div(gaussDenom)).toConst();
+            const stepOffset = uDir.mul(fi.mul(r0).mul(invTaps)).div(uRes).toConst();
+
+            // +side
+            const uvPos = uvNode.add(stepOffset);
+            let wPos: Node<'float'> = w0;
+            if (guard) {
+              const zs = viewDist(uvPos);
+              wPos = w0.mul(zs.lessThan(z0).select(clamp(coc(zs).div(safeR0), 0.0, 1.0), float(1.0)));
+            }
+            sum.addAssign(tap(uvPos).rgb.mul(wPos));
+            ws.addAssign(wPos);
+
+            // -side
+            const uvNeg = uvNode.sub(stepOffset);
+            let wNeg: Node<'float'> = w0;
+            if (guard) {
+              const zs = viewDist(uvNeg);
+              wNeg = w0.mul(zs.lessThan(z0).select(clamp(coc(zs).div(safeR0), 0.0, 1.0), float(1.0)));
+            }
+            sum.addAssign(tap(uvNeg).rgb.mul(wNeg));
+            ws.addAssign(wNeg);
+          });
+
+          c.rgb.assign(sum.div(ws));
+        });
+      }).ElseIf(uTilt.x.greaterThan(0.01), () => {
+        const k = smoothstep(0.16, 0.56, abs(uvNode.y.sub(uTilt.y))).mul(uTilt.x).toConst();
+        If(k.greaterThan(0.01), () => {
+          const sum = vec4(0.0).toVar();
+          const ws = float(0.0).toVar();
+          Loop({ start: int(-6), end: int(6), type: 'int', condition: '<=' }, ({ i }) => {
+            const fi = float(i);
+            const w = exp(fi.mul(fi).negate().div(16.0));
+            const sampleUv = uvNode.add(uDir.mul(fi).mul(k).div(uRes));
+            sum.addAssign(tap(sampleUv).mul(w));
+            ws.addAssign(w);
+          });
+          c.assign(sum.div(ws));
+        });
+      });
+
+      If(uAoK.greaterThan(0.0), () => {
+        const ao = finiteFloat(aoTextureNode.sample(uvNode).level(float(0)).r, 1.0);
+        c.rgb.mulAssign(mix(1.0, ao, uAoK));
+      });
+
+      return c;
+    });
+
+    const sharedCtx = (builder as NodeBuilder & { getSharedContext(): Record<string, unknown> }).getSharedContext();
+    this._material.contextNode = context(sharedCtx);
+    this._material.fragmentNode = blurFn();
+    this._material.needsUpdate = true;
+
+    return this._outputTextureNode;
+  }
+
+  override updateBefore(frame: NodeFrame): boolean | undefined {
+    const renderer = frame.renderer!;
+    const size = renderer.getDrawingBufferSize(_size);
+    this.setSize(size.width, size.height);
+
+    if (!this.aoActive && !this.blurry) {
+      this._outputTextureNode.value = this.sceneColorNode.value;
+      return undefined;
+    }
+
+    _rendererState = THREE.RendererUtils.resetRendererState(
+      renderer,
+      _rendererState ?? THREE.RendererUtils.saveRendererState(renderer),
+    );
+    _quadMesh.material = this._material;
+
+    // Horizontal pass (+ AO composite when active)
+    this.tColor.value = this.sceneColorNode.value;
+    this.uAoK.value = this.aoActive ? 0.85 : 0;
+    this.uDir.value.set(1, 0);
+    renderer.setRenderTarget(this.rtA);
+    _quadMesh.name = 'Post.BlurH';
+    _quadMesh.render(renderer);
+
+    if (this.blurry) {
+      // Vertical pass (AO already applied)
+      this.tColor.value = this.rtA.texture;
+      this.uAoK.value = 0;
+      this.uDir.value.set(0, 1);
+      renderer.setRenderTarget(this.rtB);
+      _quadMesh.name = 'Post.BlurV';
+      _quadMesh.render(renderer);
+      this._outputTextureNode.value = this.rtB.texture;
+    } else {
+      this._outputTextureNode.value = this.rtA.texture;
+    }
+
+    THREE.RendererUtils.restoreRendererState(renderer, _rendererState);
+    return undefined;
+  }
+
+  override dispose(): void {
+    super.dispose();
+    this.rtA.dispose();
+    this.rtB.dispose();
+    this._material.dispose();
+  }
+}
 
 export class Post {
-  /** The scene as lit: HDR colour (multisampled on the high preset) and its depth. */
-  private rtScene: THREE.WebGLRenderTarget;
-  private rtA: THREE.WebGLRenderTarget;
-  private rtB: THREE.WebGLRenderTarget;
-  /** The finished picture, when FXAA still has to run over it. */
-  private rtOut: THREE.WebGLRenderTarget | null = null;
-  private gtao: GTAOPass | null = null;
-  private bloom: UnrealBloomPass;
-  private fxaa: FXAAPass | null = null;
-  private quad = new FullScreenQuad();
-  private blur: THREE.ShaderMaterial;
-  private film: THREE.ShaderMaterial;
-  private size = new THREE.Vector2();
+  private readonly pipeline: THREE.RenderPipeline;
+  private readonly scenePass: PassNode;
+  private readonly aoNode: GatedGTAONode | null = null;
+  private readonly aoDenoiseNode: Node | null = null;
+  private readonly aoDenoisedRTT: RTTNode | null = null;
+  private readonly blurNode: SeparableBlurNode;
+  private readonly bloomNode: GatedBloomNode;
+  private readonly filmNode: Node<'vec4'>;
+  private readonly filmRTT: RTTNode | null = null;
+  private readonly fxaaNode: Node | null = null;
+  private usingFxaa = false;
 
-  constructor(private renderer: THREE.WebGLRenderer, private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, ao: boolean, private samples = 4) {
-    const hdr = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, depthBuffer: false };
-    this.rtScene = new THREE.WebGLRenderTarget(1, 1, { ...hdr, depthBuffer: true, samples, depthTexture: new THREE.DepthTexture(1, 1) });
-    this.rtA = new THREE.WebGLRenderTarget(1, 1, hdr);
-    this.rtB = new THREE.WebGLRenderTarget(1, 1, hdr);
-    if (ao) {
-      // from the scene's own depth (normals rebuilt from it): no second render of the scene. At half resolution,
-      // a quarter of the pixels for the costliest effect; denoised and blended back up it looks the same.
-      this.gtao = new GTAOPass(scene, camera, 1, 1);
-      this.gtao.setGBuffer(this.rtScene.depthTexture!);
-      this.gtao.output = GTAOPass.OUTPUT.Off;
-      this.gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 1.5, scale: 1.0, samples: 12 });
-      this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
-      // three's GTAO takes sqrt(1 - cos²) and acos(cos) of horizon cosines that are dot products of unit vectors:
-      // they round past ±1 where a normal rebuilt from depth stands square to the view (silhouettes, far ground at a
-      // grazing angle), and the NaN that gives would be spread by the denoiser into a dark blot
-      const gm = this.gtao.gtaoMaterial;
-      const horizon = 'vec2 sinHorizons = sqrt(1. - cosHorizons * cosHorizons);';
-      if (gm.fragmentShader.includes(horizon)) {
-        gm.fragmentShader = gm.fragmentShader.replace(horizon, 'cosHorizons = clamp(cosHorizons, -1., 1.);\n\t\t\t\tvec2 sinHorizons = sqrt(max(1. - cosHorizons * cosHorizons, 0.));');
-        gm.needsUpdate = true;
-      } else console.warn('post: the GTAO shader changed shape; its horizon clamp is not in');
+  // Film pass uniforms
+  private readonly uRes = uniform(new THREE.Vector2(1, 1));
+  private readonly uExposure = uniform(1);
+  private readonly uTone = uniform(0);
+  private readonly uSharpen = uniform(0);
+  private readonly uContrast = uniform(0);
+  private readonly uVignette = uniform(0.3);
+  private readonly uFade = uniform(0);
+  private readonly uFadeColor = uniform(new THREE.Color(0x05050c));
+  private readonly uTint = uniform(new THREE.Vector3(1, 1, 1));
+  private readonly uSat = uniform(1);
+  private readonly uLift = uniform(0);
+
+  constructor(
+    private renderer: THREE.WebGPURenderer,
+    private scene: THREE.Scene,
+    private camera: THREE.PerspectiveCamera,
+    aoEnabled: boolean,
+    private samples = 4,
+  ) {
+    this.scenePass = pass(this.scene, this.camera, { samples: this.samples });
+    const sceneColor = this.scenePass.getTextureNode('output');
+    const sceneDepth = this.scenePass.getTextureNode('depth');
+
+    let aoTex: TextureNode = texture(WHITE_1X1_TEX);
+    if (aoEnabled) {
+      // Half-resolution GTAO from depth (normals reconstructed via getNormalFromDepth: no second scene pass).
+      const gtao = new GatedGTAONode(sceneDepth, this.camera);
+      gtao.resolutionScale = 0.5;
+      gtao.radius.value = 1.6;
+      gtao.thickness.value = 1.5;
+      gtao.scale.value = 1.0;
+      gtao.samples.value = 12;
+      this.aoNode = gtao;
+
+      const denoised = denoise(gtao.getTextureNode(), sceneDepth, null as unknown as Node, this.camera);
+      denoised.lumaPhi.value = 10;
+      denoised.depthPhi.value = 2;
+      denoised.normalPhi.value = 3;
+      denoised.radius.value = 6;
+      this.aoDenoiseNode = denoised;
+
+      // Render denoise into a half-resolution target so it runs at 1/4 pixel count (matching legacy GTAOPass).
+      this.aoDenoisedRTT = convertToTexture(denoised, null, null, {
+        resolutionScale: 0.5,
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+      });
+      aoTex = this.aoDenoisedRTT;
     }
-    this.blur = new THREE.ShaderMaterial({
-      uniforms: {
-        tColor: { value: null }, tDepth: { value: this.rtScene.depthTexture }, tAO: { value: null }, aoK: { value: 0 }, dir: { value: new THREE.Vector2(1, 0) },
-        res: { value: new THREE.Vector2(1, 1) }, clip: { value: new THREE.Vector2(1, 1000) }, dof: { value: new THREE.Vector4() }, tilt: { value: new THREE.Vector2() },
-      },
-      // high: six taps a side, each checked against the depth; below it four, unchecked (half the texture reads)
-      defines: { TAPS: quality.level === 'high' ? 6 : 4, GUARD: quality.level === 'high' ? 1 : 0 },
-      vertexShader: quadVS, fragmentShader: BLUR_FS, depthTest: false, depthWrite: false,
+
+    this.blurNode = new SeparableBlurNode(sceneColor, sceneDepth, aoTex, quality.level === 'high');
+    const blurOut = this.blurNode.getTextureNode();
+
+    this.bloomNode = new GatedBloomNode(blurOut, 0.2, 0.55, 1.4);
+    this.bloomNode.setResolutionScale(0.5);
+
+    const bloomTex = (this.bloomNode as unknown as { getTextureNode(): TextureNode }).getTextureNode();
+    const uBloomOn = this.bloomNode.strength;
+    const {
+      uRes,
+      uExposure,
+      uTone,
+      uSharpen,
+      uContrast,
+      uVignette,
+      uFade,
+      uFadeColor,
+      uTint,
+      uSat,
+      uLift,
+    } = this;
+
+    // Combine base HDR + optional bloom, then sharpen + tone map + sRGB + era grade + vignette + dither + fade.
+    const filmFn = Fn(() => {
+      const uvNode = uv();
+      const readHdr = (sampleUv: Node<'vec2'>): Node<'vec3'> => {
+        const base = finite3(blurOut.sample(sampleUv).level(float(0)).rgb);
+        const glow = finite3(bloomTex.sample(sampleUv).level(float(0)).rgb);
+        return uBloomOn.greaterThan(0.01).select(base.add(glow), base);
+      };
+
+      const hdr = readHdr(uvNode).toVar();
+      If(uSharpen.greaterThan(0.0), () => {
+        // Sharpen luminance before tone mapping, clamped to the 4-neighbour range (crisp edges, no halos).
+        const px = vec2(1.0).div(uRes);
+        const W = vec3(0.299, 0.587, 0.114);
+        const l0 = dot(hdr, W);
+        const a = dot(readHdr(uvNode.add(vec2(px.x, 0.0))), W);
+        const b = dot(readHdr(uvNode.sub(vec2(px.x, 0.0))), W);
+        const u = dot(readHdr(uvNode.add(vec2(0.0, px.y))), W);
+        const d = dot(readHdr(uvNode.sub(vec2(0.0, px.y))), W);
+        const lo = min(l0, min(min(a, b), min(u, d)));
+        const hi = max(l0, max(max(a, b), max(u, d)));
+        const sharpenedL = clamp(
+          l0.add(l0.sub(a.add(b).add(u).add(d).mul(0.25)).mul(uSharpen).mul(1.6)),
+          lo,
+          hi,
+        );
+        hdr.mulAssign(sharpenedL.div(max(l0, 1e-4)));
+      });
+
+      const posHdr = max(hdr, 0.0);
+      const toneMapped = (
+        select(
+          uTone.greaterThan(0.5),
+          acesFilmicToneMapping(posHdr, uExposure),
+          neutralToneMapping(posHdr, uExposure),
+        ) as unknown as Node<'vec3'>
+      ).clamp(0.0, 1.0);
+      const c = (sRGBTransferOETF(toneMapped) as unknown as Node<'vec3'>).toVar();
+
+      const luma = dot(c, vec3(0.299, 0.587, 0.114));
+      c.assign(mix(vec3(luma), c, uSat).mul(uTint).add(uLift));
+      c.assign(mix(c, c.mul(c).mul(float(3.0).sub(c.mul(2.0))), uContrast));
+
+      const p = uvNode.sub(0.5);
+      const pv = vec2(p.x.mul(1.2), p.y);
+      c.mulAssign(float(1.0).sub(uVignette.mul(smoothstep(0.25, 0.85, length(pv)))));
+
+      const grain = fract(sin(dot(screenCoordinate.xy, vec2(12.9898, 78.233))).mul(43758.5453))
+        .sub(0.5)
+        .div(160.0);
+      c.addAssign(grain);
+      c.assign(mix(c, uFadeColor.rgb, uFade));
+
+      return vec4(c, 1.0);
     });
-    this.film = new THREE.ShaderMaterial({
-      uniforms: {
-        tColor: { value: null }, res: { value: new THREE.Vector2(1, 1) }, toneMappingExposure: { value: 1 }, exposure: { value: 1 }, tone: { value: 0 }, sharpen: { value: 0 }, contrast: { value: 0 },
-        vignette: { value: 0.3 }, fade: { value: 0 }, fadeColor: { value: new THREE.Color(0x05050c) }, tint: { value: new THREE.Vector3(1, 1, 1) }, sat: { value: 1 }, lift: { value: 0 },
-      },
-      vertexShader: quadVS, fragmentShader: FILM_FS, depthTest: false, depthWrite: false, toneMapped: false,
-    });
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.2, 0.55, 1.4);
-    // The bloom blurs its input through five ever coarser levels, so a single non-finite pixel (NaN or Inf, from any
-    // shader or a driver's quirk) comes out as a large flashing square: on the globe in v0.14.1, through WebKitGTK,
-    // that was one pixel of the sky's reflection on the sea. The causes are fixed where they were; its way in drops
-    // any such pixel as well, so one bad pixel stays one pixel.
-    const hp = this.bloom.materialHighPassFilter;
-    const read = 'vec4 texel = texture2D( tDiffuse, vUv );';
-    if (hp.fragmentShader.includes(read)) {
-      // (tested on the bits: a fast-math compiler may fold a float comparison as if NaN couldn't happen)
-      const test = 'any( equal( floatBitsToUint( texel.rgb ) & 0x7f800000u, uvec3( 0x7f800000u ) ) )';
-      hp.fragmentShader = hp.fragmentShader.replace(read, `${read}\n\t\t\tif ( ${test} ) texel = vec4( 0.0 );`);
-      hp.needsUpdate = true;
-    } else console.warn('post: the bloom high-pass changed shape; its non-finite guard is not in');
-    // no MSAA (the medium and low presets): a cheap FXAA pass keeps edges from stair-stepping
-    if (!samples) {
-      this.fxaa = new FXAAPass();
-      this.fxaa.renderToScreen = true;
-      this.rtOut = new THREE.WebGLRenderTarget(1, 1, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, depthBuffer: false });
+
+    this.filmNode = filmFn() as unknown as Node<'vec4'>;
+
+    // No MSAA (medium and low presets): run FXAA on the developed sRGB image when enabled.
+    if (!this.samples) {
+      this.filmRTT = convertToTexture(this.filmNode, null, null, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+      });
+      this.fxaaNode = fxaa(this.filmRTT);
+      this.usingFxaa = true;
     }
+
+    this.pipeline = new THREE.RenderPipeline(
+      this.renderer,
+      this.usingFxaa && this.fxaaNode ? this.fxaaNode : this.filmNode,
+    );
+    // Film pass already applies exposure, Neutral/ACES tone curve, and sRGB OETF.
+    this.pipeline.outputColorTransform = false;
     this.resize();
   }
 
   resize() {
-    const size = this.renderer.getSize(this.size);
-    const pr = this.renderer.getPixelRatio();
-    const w = Math.max(1, Math.round(size.x * pr)), h = Math.max(1, Math.round(size.y * pr));
-    this.rtScene.setSize(w, h);
-    this.rtA.setSize(w, h);
-    this.rtB.setSize(w, h);
-    this.rtOut?.setSize(w, h);
-    this.gtao?.setSize(Math.max(1, Math.round(w / 2)), Math.max(1, Math.round(h / 2)));
-    this.bloom.setSize(w, h);
-    this.fxaa?.setSize(w, h);
-    this.blur.uniforms.res.value.set(w, h);
-    this.film.uniforms.res.value.set(w, h);
+    const size = this.renderer.getDrawingBufferSize(_size);
+    const w = Math.max(1, Math.round(size.width));
+    const h = Math.max(1, Math.round(size.height));
+    this.scenePass.setSize(w, h);
+    this.aoNode?.setSize(w, h);
+    this.blurNode.setSize(w, h);
+    // Note: BloomNode resizes itself inside updateBefore() after setup() allocates _separableBlurMaterials;
+    // calling bloomNode.setSize() before the first render throws on empty _separableBlurMaterials.
+    this.uRes.value.set(w, h);
   }
 
-  private pass(mat: THREE.ShaderMaterial, to: THREE.WebGLRenderTarget | null) {
-    this.quad.material = mat;
-    this.renderer.setRenderTarget(to);
-    this.quad.render(this.renderer);
-  }
+  render(_dt: number, look: Look, fade: number, era = 1) {
+    const size = this.renderer.getDrawingBufferSize(_size);
+    const w = Math.max(1, Math.round(size.width));
+    const h = Math.max(1, Math.round(size.height));
+    this.uRes.value.set(w, h);
 
-  render(dt: number, look: Look, fade: number, era = 1) {
-    const r = this.renderer;
-    r.setRenderTarget(this.rtScene);
-    r.render(this.scene, this.camera);
-    let src = this.rtScene;
-    const ao = !!this.gtao && look.ao;
-    if (ao) this.gtao!.render(r, this.rtA, this.rtScene, dt, false);
-    // the blur: by depth where the scene gives a focus distance, else the screen band (if it wants one)
-    const bu = this.blur.uniforms;
+    const aoActive = !!this.aoNode && look.ao;
+    if (this.aoNode) this.aoNode.enabled = aoActive;
+    if (this.aoDenoisedRTT) {
+      this.aoDenoisedRTT.autoUpdate = aoActive;
+      this.aoDenoisedRTT.textureNeedsUpdate = aoActive;
+    }
+
     const dof = look.dof && look.dof.max > 0.01 ? look.dof : null;
-    // (the low preset skips the blur and the sharpen: two full-screen passes fewer)
+    // The low preset skips the blur and sharpen: two full-screen passes fewer.
     const blurry = quality.level !== 'low' && (!!dof || look.tilt > 0.01);
-    if (ao || blurry || this.samples > 0) {
-      const h = this.film.uniforms.res.value.y;
-      bu.clip.value.set(this.camera.near, this.camera.far);
-      if (dof) bu.dof.value.set(dof.focus, 1 / Math.max(0.01, dof.range * dof.focus), (dof.max * h) / 1080, 1);
-      else bu.dof.value.set(0, 0, 0, 0);
-      bu.tilt.value.set(look.tilt, look.focus);
-      bu.tColor.value = src.texture;
-      bu.tAO.value = ao ? this.gtao!.pdRenderTarget.texture : null;
-      bu.aoK.value = ao ? 0.85 : 0;
-      bu.dir.value.set(1, 0);
-      this.pass(this.blur, this.rtA);
-      src = this.rtA;
-      if (blurry) {
-        bu.tColor.value = src.texture;
-        bu.aoK.value = 0;
-        bu.dir.value.set(0, 1);
-        this.pass(this.blur, this.rtB);
-        src = this.rtB;
-      }
+    this.blurNode.aoActive = aoActive;
+    this.blurNode.blurry = blurry;
+    this.blurNode.uClip.value.set(this.camera.near, this.camera.far);
+    if (dof) {
+      this.blurNode.uDof.value.set(
+        dof.focus,
+        1 / Math.max(0.01, dof.range * dof.focus),
+        (dof.max * h) / 1080,
+        1,
+      );
+    } else {
+      this.blurNode.uDof.value.set(0, 0, 0, 0);
     }
-    if (look.bloom > 0.01) {
-      this.bloom.strength = look.bloom;
-      this.bloom.threshold = look.bloomThreshold;
-      // adds its glow onto the picture in place
-      this.bloom.render(r, this.rtA, src, dt, false);
-    }
+    this.blurNode.uTilt.value.set(look.tilt, look.focus);
+
+    this.bloomNode.strength.value = look.bloom > 0.01 ? look.bloom : 0;
+    this.bloomNode.threshold.value = look.bloomThreshold;
+
     const gr = ERA_GRADES[Math.max(0, Math.min(4, era))];
-    const fu = this.film.uniforms;
-    fu.tColor.value = src.texture;
-    fu.exposure.value = look.exposure ?? 1;
-    fu.tone.value = look.tone === 'filmic' ? 1 : 0;
-    fu.sharpen.value = quality.level === 'low' ? 0 : look.sharpen ?? 0;
-    fu.contrast.value = look.contrast ?? 0;
-    fu.tint.value.set(...gr.tint);
-    fu.sat.value = gr.sat * (look.saturation ?? 1);
-    fu.lift.value = gr.lift;
-    fu.vignette.value = look.vignette;
-    fu.fade.value = Math.max(0, Math.min(1, fade));
-    if (this.fxaa && this.rtOut && look.fxaa !== false) {
-      this.pass(this.film, this.rtOut);
-      this.fxaa.render(r, this.rtA, this.rtOut, dt, false);
-    } else this.pass(this.film, null);
+    this.uExposure.value = look.exposure ?? 1;
+    this.uTone.value = look.tone === 'filmic' ? 1 : 0;
+    this.uSharpen.value = quality.level === 'low' ? 0 : (look.sharpen ?? 0);
+    this.uContrast.value = look.contrast ?? 0;
+    this.uTint.value.set(...gr.tint);
+    this.uSat.value = gr.sat * (look.saturation ?? 1);
+    this.uLift.value = gr.lift;
+    this.uVignette.value = look.vignette;
+    this.uFade.value = Math.max(0, Math.min(1, fade));
+
+    const wantFxaa = !!this.fxaaNode && look.fxaa !== false;
+    if (wantFxaa !== this.usingFxaa) {
+      this.usingFxaa = wantFxaa;
+      this.pipeline.outputNode = wantFxaa && this.fxaaNode ? this.fxaaNode : this.filmNode;
+      this.pipeline.needsUpdate = true;
+    }
+
+    this.pipeline.render();
   }
 
   dispose() {
-    this.rtScene.depthTexture?.dispose();
-    for (const t of [this.rtScene, this.rtA, this.rtB, this.rtOut]) t?.dispose();
-    this.gtao?.dispose();
-    this.bloom.dispose();
-    this.fxaa?.dispose();
-    this.blur.dispose();
-    this.film.dispose();
-    this.quad.dispose();
+    this.pipeline.dispose();
+    this.scenePass.dispose();
+    this.aoNode?.dispose();
+    this.aoDenoiseNode?.dispose();
+    this.aoDenoisedRTT?.dispose();
+    this.blurNode.dispose();
+    this.bloomNode.dispose();
+    this.filmRTT?.dispose();
+    this.fxaaNode?.dispose();
   }
 }
