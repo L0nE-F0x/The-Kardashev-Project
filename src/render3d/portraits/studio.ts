@@ -14,7 +14,7 @@
  */
 import * as THREE from 'three/webgpu';
 import { Fn, float, neutralToneMapping, screenUV, sRGBTransferOETF, texture, vec2, vec4 } from 'three/tsl';
-import { softwareGpu } from '../quality';
+import { probeGpuInfo } from '../quality';
 import type { Shot } from './parts';
 
 /** The picture's size in pixels (shown at 40–120 CSS px, so twice the largest at 1×). */
@@ -30,14 +30,6 @@ const SUPER = 2;
 
 /** The frame at the bust's depth: this many head-radii tall, centred a little under the head's middle. */
 export const FRAME = { height: 3.4, centreY: -0.2 };
-
-interface GpuAdapterLike {
-  isFallbackAdapter?: boolean;
-  info?: { isFallbackAdapter?: boolean };
-}
-interface GpuLike {
-  requestAdapter(options?: { powerPreference?: 'high-performance' | 'low-power' }): Promise<GpuAdapterLike | null>;
-}
 
 interface Studio {
   renderer: THREE.WebGPURenderer;
@@ -55,37 +47,6 @@ interface Studio {
 let studio: Studio | null | undefined;
 let initPromise: Promise<boolean> | null = null;
 let generation = 0;
-
-function probeWebGLRenderer(): string {
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    const ext = gl?.getExtension('WEBGL_debug_renderer_info');
-    const name = gl && ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
-    gl?.getExtension('WEBGL_lose_context')?.loseContext();
-    return name;
-  } catch {
-    return '';
-  }
-}
-
-/**
- * If WebGPU only exposes a software fallback adapter (e.g. SwiftShader Dawn) while WebGL2 runs on hardware,
- * force WebGL2 so portraits don't get trapped on software WebGPU.
- */
-async function shouldForceWebGL(): Promise<boolean> {
-  const gpu = typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: GpuLike }).gpu : undefined;
-  if (!gpu) return false;
-  try {
-    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) return false;
-    const fallback = adapter.isFallbackAdapter === true || adapter.info?.isFallbackAdapter === true;
-    if (!fallback) return false;
-    const glName = probeWebGLRenderer();
-    return !!glName && !softwareGpu(glName);
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Initialize the portrait studio once (idempotent). Resolves to `true` when ready to photograph busts,
@@ -105,7 +66,7 @@ export function initStudio(): Promise<boolean> {
     let raw: THREE.RenderTarget | null = null;
     let developMat: THREE.NodeMaterial | null = null;
     try {
-      const forceWebGL = await shouldForceWebGL();
+      const { preferForceWebGL: forceWebGL } = await probeGpuInfo();
       if (gen !== generation) return false;
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = PORTRAIT_PX;

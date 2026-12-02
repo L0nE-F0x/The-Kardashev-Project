@@ -78,7 +78,8 @@ export class Stage3D implements GameStage {
 
   /**
    * Initialize the underlying `WebGPURenderer` (with automatic WebGL2 fallback, and forcing WebGL2
-   * if WebGPU only exposes a software fallback adapter while hardware WebGL2 is available).
+   * if WebGPU only exposes a software fallback adapter or fails the canvas present probe while
+   * WebGL2 is available).
    */
   init(): Promise<void> {
     if (this.initPromise) return this.initPromise;

@@ -37,6 +37,7 @@ const PRESETS: Record<QualityLevel, Omit<Quality, 'adaptive'>> = {
 export const quality: Quality = { ...PRESETS.high, adaptive: false };
 
 let cachedWebglName: string | undefined;
+let cachedWebglAvailable: boolean | undefined;
 
 /**
  * The GPU's name from WebGL2's debug extension (Chromium/Electron reports the real adapter model name
@@ -47,12 +48,14 @@ export function gpuName(): string {
   if (typeof document === 'undefined') return '';
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
+    cachedWebglAvailable = !!gl;
     const ext = gl?.getExtension('WEBGL_debug_renderer_info');
     const name = gl && ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
     gl?.getExtension('WEBGL_lose_context')?.loseContext();
     cachedWebglName = name;
     return name;
   } catch {
+    cachedWebglAvailable = false;
     return '';
   }
 }
@@ -76,13 +79,21 @@ export interface GpuProbeInfo {
   webgpuAvailable: boolean;
   /** Whether the WebGPU adapter is a CPU/software fallback (e.g. SwiftShader). */
   webgpuFallback: boolean;
+  /**
+   * Whether a minimal 4×4 WebGPU `<canvas>` clear-red pass presented visibly to the 2D compositor.
+   * `true` when verified (or when WebGPU was not probed / no DOM 2D canvas exists); `false` when a
+   * hardware WebGPU adapter's canvas composites as transparent `[0, 0, 0, 0]` (e.g. Linux NVIDIA
+   * headless Vulkan Dawn↔Skia `VulkanImageBacking` interop bug) or fails device/context setup.
+   */
+  canvasPresentOk: boolean;
   /** Unmasked WebGL2 renderer string (empty in Node/headless without WebGL). */
   webglName: string;
   /** Whether WebGL2 reports a software renderer. */
   webglSoftware: boolean;
   /**
-   * True when WebGPU returned a software fallback adapter while WebGL2 is hardware-accelerated:
-   * pass `forceWebGL: true` to `WebGPURenderer` so users are not trapped on SwiftShader WebGPU.
+   * True when `WebGPURenderer` should force WebGL2 (`forceWebGL: true`):
+   * - WebGPU only exposed a software fallback adapter while hardware WebGL2 is available, or
+   * - WebGPU canvas compositing failed (`canvasPresentOk === false`) while WebGL2 is available.
    */
   preferForceWebGL: boolean;
 }
@@ -91,20 +102,119 @@ let gpuProbePromise: Promise<GpuProbeInfo> | null = null;
 let cachedProbe: GpuProbeInfo | null = null;
 
 /**
- * Probe WebGPU adapter availability & fallback status alongside the WebGL2 renderer name.
- * Cached after the first call so `main.ts` and `Stage3D.init()` share one probe.
+ * Fast 4×4 WebGPU `<canvas>` present probe: clears a detached WebGPU canvas to opaque red `(1, 0, 0, 1)`,
+ * waits for GPU completion, and composites it onto a 4×4 2D canvas via `drawImage`.
+ *
+ * Detects drivers where WebGPU offscreen work succeeds while onscreen `<canvas>` compositing silently
+ * returns transparent `[0, 0, 0, 0]` (e.g. Linux NVIDIA 615.x headless Vulkan Dawn↔Skia interop bug).
+ */
+async function probeWebGPUCanvasPresent(adapter: GPUAdapter): Promise<boolean> {
+  if (typeof document === 'undefined') return true;
+  let device: GPUDevice | null = null;
+  let ctx: GPUCanvasContext | null = null;
+  try {
+    const c2d = document.createElement('canvas');
+    c2d.width = 4;
+    c2d.height = 4;
+    const ctx2d = c2d.getContext('2d', { willReadFrequently: true });
+    if (!ctx2d) return true;
+
+    const c = document.createElement('canvas');
+    c.width = 4;
+    c.height = 4;
+    ctx = c.getContext('webgpu') as unknown as GPUCanvasContext | null;
+    if (!ctx) return false;
+
+    device = await adapter.requestDevice();
+    if (!device) return false;
+
+    const format: GPUTextureFormat =
+      typeof navigator.gpu?.getPreferredCanvasFormat === 'function'
+        ? navigator.gpu.getPreferredCanvasFormat()
+        : 'bgra8unorm';
+    ctx.configure({ device, format, alphaMode: 'premultiplied' });
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: ctx.getCurrentTexture().createView(),
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 1, g: 0, b: 0, a: 1 },
+        },
+      ],
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = await Promise.race([
+        device.queue.onSubmittedWorkDone().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 1500);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      if (!done) return false;
+    }
+
+    ctx2d.clearRect(0, 0, 4, 4);
+    ctx2d.drawImage(c, 0, 0);
+    const { data } = ctx2d.getImageData(0, 0, 1, 1);
+    return data[0] > 200 && data[3] > 200;
+  } catch {
+    return false;
+  } finally {
+    try {
+      ctx?.unconfigure();
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      device?.destroy();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+/** Reset cached GPU probe results (intended for unit tests). */
+export function resetGpuProbeCache(): void {
+  cachedWebglName = undefined;
+  cachedWebglAvailable = undefined;
+  gpuProbePromise = null;
+  cachedProbe = null;
+}
+
+/**
+ * Probe WebGPU adapter availability, fallback status, and onscreen `<canvas>` compositing alongside
+ * the WebGL2 renderer name. Cached after the first call so `main.ts`, `Stage3D`, `portraits/studio.ts`,
+ * and `landing/globe3d.ts` all share one probe.
  */
 export function probeGpuInfo(): Promise<GpuProbeInfo> {
   if (gpuProbePromise) return gpuProbePromise;
   gpuProbePromise = (async (): Promise<GpuProbeInfo> => {
     const webglName = gpuName();
+    const webglAvailable = cachedWebglAvailable === true;
     const webglSoftware = softwareGpu(webglName);
     let webgpuAvailable = false;
     let webgpuFallback = false;
+    let canvasPresentOk = true;
 
     if (typeof navigator !== 'undefined' && navigator.gpu) {
       try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        // Retry once with `featureLevel: 'compatibility'` (matching Three.js `WebGPUBackend.init()`):
+        // handles both compatibility-only adapters and Linux Vulkan cold-start where Chromium's first
+        // `requestAdapter()` returns `null` while the GPU process finishes recovery, yet the immediate
+        // follow-up inside `WebGPUBackend.init()` succeeds.
+        const adapter =
+          (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+          (await navigator.gpu.requestAdapter({
+            powerPreference: 'high-performance',
+            featureLevel: 'compatibility',
+          } as GPURequestAdapterOptions));
         if (adapter) {
           webgpuAvailable = true;
           const info = adapter.info ?? (await adapter.requestAdapterInfo?.().catch(() => undefined));
@@ -113,14 +223,19 @@ export function probeGpuInfo(): Promise<GpuProbeInfo> {
             info?.isFallbackAdapter === true ||
             softwareGpu(info?.description ?? '') ||
             softwareGpu(info?.device ?? '');
+          if (!webgpuFallback && typeof document !== 'undefined') {
+            canvasPresentOk = await probeWebGPUCanvasPresent(adapter);
+          }
         }
       } catch {
         webgpuAvailable = false;
       }
     }
 
-    const preferForceWebGL = webgpuAvailable && webgpuFallback && webglName !== '' && !webglSoftware;
-    cachedProbe = { webgpuAvailable, webgpuFallback, webglName, webglSoftware, preferForceWebGL };
+    const preferForceWebGL =
+      webgpuAvailable &&
+      ((webgpuFallback && webglName !== '' && !webglSoftware) || (!canvasPresentOk && webglAvailable));
+    cachedProbe = { webgpuAvailable, webgpuFallback, canvasPresentOk, webglName, webglSoftware, preferForceWebGL };
     return cachedProbe;
   })();
   return gpuProbePromise;

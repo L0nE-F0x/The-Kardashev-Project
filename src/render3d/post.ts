@@ -111,6 +111,12 @@ export const ERA_GRADES: { tint: [number, number, number]; sat: number; lift: nu
 const _size = new THREE.Vector2();
 const _quadMesh = new THREE.QuadMesh(new THREE.NodeMaterial());
 let _rendererState: THREE.RendererUtils.RendererState | null = null;
+const _lastPostFrameId = new WeakMap<THREE.WebGPURenderer, number>();
+
+type RendererInternals = {
+  _nodes?: { nodeFrame?: { frameId: number } };
+  info?: { frame: number };
+};
 
 type NodeBuilderInternal = NodeBuilder & {
   getNodeProperties(node: Node): Record<string, unknown>;
@@ -665,7 +671,27 @@ export class Post {
       this.pipeline.needsUpdate = true;
     }
 
-    this.pipeline.render();
+    // Three.js WebGPURenderer only increments `nodeFrame.frameId` once per browser rAF tick (via its
+    // internal `Animation` loop), while every post node (`PassNode`, `GTAONode`, `DenoiseNode`,
+    // `RTTNode`, `SeparableBlurNode`, `BloomNode`, `FXAANode`) uses `NodeUpdateType.FRAME` so nested
+    // sub-passes don't re-trigger upstream passes within the same render. When `Post.render()` runs
+    // more than once in the same rAF tick (e.g. `Stage3D.capture()` right after `Stage3D.frame()`, or
+    // the frame right after `capture()` restores viewport/size), advancing `frameId` ensures every
+    // active pass executes once at the current resolution and camera pose.
+    const rendererInternals = this.renderer as unknown as RendererInternals;
+    const nodeFrame = rendererInternals._nodes?.nodeFrame;
+    if (nodeFrame && _lastPostFrameId.get(this.renderer) === nodeFrame.frameId) {
+      nodeFrame.frameId++;
+      if (rendererInternals.info) rendererInternals.info.frame = nodeFrame.frameId;
+    }
+
+    try {
+      this.pipeline.render();
+    } finally {
+      // Record after `pipeline.render()` because the very first `renderer.render()` synchronously
+      // starts Three's internal `Animation` loop, bumping `frameId` from 0 to 1 inside the call.
+      if (nodeFrame) _lastPostFrameId.set(this.renderer, nodeFrame.frameId);
+    }
   }
 
   dispose() {
