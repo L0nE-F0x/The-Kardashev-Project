@@ -102,10 +102,10 @@ export function endCardBackdrop(stage: GameStage): EndCardBackdrop | null {
         };
         sc.camera.updateMatrixWorld();
         sun = at(new THREE.Vector3(0, 0, 0));
-        // the Earth is the mesh that wears the globe's material (tagged userData.isEarth on NodeMaterial, or legacy tLand/tColor)
+        // the Earth is the mesh that wears the globe's material (tagged userData.isEarth on earthMaterial)
         sc.scene.traverse((o) => {
-          const mat = (o as THREE.Mesh).material as (THREE.Material & { uniforms?: Record<string, unknown> }) | undefined;
-          if (!earth && (o.userData?.isEarth || mat?.userData?.isEarth || (mat?.uniforms?.tLand && mat?.uniforms?.tColor))) {
+          const mat = (o as THREE.Mesh).material as THREE.Material | undefined;
+          if (!earth && (o.userData?.isEarth || mat?.userData?.isEarth)) {
             earth = at(o.getWorldPosition(new THREE.Vector3()));
           }
         });

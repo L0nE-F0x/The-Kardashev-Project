@@ -414,9 +414,6 @@ export function disposeObject(root: THREE.Object3D) {
     for (const k of TEX_KEYS) addTex(rec[k]);
     const tracked = ownedTextures.get(mat);
     if (tracked) for (const t of tracked) addTex(t);
-    // TODO(wave2): remove legacy ShaderMaterial.uniforms walk once all ShaderMaterials migrate to NodeMaterial
-    const u = (mat as THREE.ShaderMaterial).uniforms;
-    if (u) for (const v of Object.values(u)) addTex(v?.value);
     mat.dispose();
   }
   for (const t of texs) {

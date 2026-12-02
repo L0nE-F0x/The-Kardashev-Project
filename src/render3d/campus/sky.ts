@@ -41,12 +41,6 @@ import { atmo, createCampusFogNode } from '../atmosphere';
 import { createSpriteField, pointSizeToSpriteScale } from '../tsl/sprites';
 import { cachedEarthTextures, cloudMaterial, earthMaterial } from '../globe/earth';
 
-type SunHandle = THREE.Material & {
-  u?: { sunDir: { value: THREE.Vector3 } };
-  uniforms?: { sunDir: { value: THREE.Vector3 } };
-};
-const sunDirOf = (m: THREE.Material) => ((m as SunHandle).u ?? (m as SunHandle).uniforms)!.sunDir.value;
-
 interface Key {
   alt: number;
   /** The dome: the zenith, the horizon away from the sun (the haze's own colour), how bright the whole sky is. */
@@ -308,13 +302,13 @@ export class CampusSky {
       if (tex) {
         // the real Earth (the globe's textures), lit from the side so its night half shows its cities
         const mat = earthMaterial(tex, 1440, 720);
-        sunDirOf(mat).set(0.8, 0.25, 0.55).normalize();
+        mat.u.sunDir.value.set(0.8, 0.25, 0.55).normalize();
         mat.fog = false;
         const earth = new THREE.Mesh(new THREE.SphereGeometry(er, 64, 32), mat);
         earth.position.copy(pos);
         earth.rotation.set(0.3, 2.2, 0);
         const cm = cloudMaterial(tex);
-        sunDirOf(cm).copy(sunDirOf(mat));
+        cm.u.sunDir.value.copy(mat.u.sunDir.value);
         cm.fog = false;
         const clouds = new THREE.Mesh(new THREE.SphereGeometry(er * 1.01, 64, 32), cm);
         clouds.position.copy(pos);

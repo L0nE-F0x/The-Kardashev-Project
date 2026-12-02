@@ -14,7 +14,6 @@
  * (including GLTF models) via `renderer.library.materialNodes`.
  */
 import * as THREE from 'three/webgpu';
-import type { WebGLRenderer } from 'three';
 import type {
   MeshPhysicalNodeMaterialParameters,
   MeshStandardNodeMaterialParameters,
@@ -458,27 +457,25 @@ export class LampField {
     atmo.uLampTex.value = this.rt.texture;
   }
 
-  // TODO(wave2): drop legacy WebGLRenderer union once campusScene.ts updates its stage.renderer cast
-  render(renderer: THREE.WebGPURenderer | WebGLRenderer, scene: THREE.Scene) {
-    const r = renderer as THREE.WebGPURenderer;
-    const target = r.getRenderTarget();
-    const shadowsEnabled = r.shadowMap.enabled;
-    const alpha = r.getClearAlpha();
-    r.getClearColor(this.prev);
+  render(renderer: THREE.WebGPURenderer, scene: THREE.Scene) {
+    const target = renderer.getRenderTarget();
+    const shadowsEnabled = renderer.shadowMap.enabled;
+    const alpha = renderer.getClearAlpha();
+    renderer.getClearColor(this.prev);
     const bg = scene.background;
     const fog = scene.fog;
     const fogNode = scene.fogNode;
     scene.background = null;
     scene.fog = null;
     scene.fogNode = null;
-    r.shadowMap.enabled = false;
-    r.setRenderTarget(this.rt);
-    r.setClearColor(this.clear, 1);
-    r.clear();
-    r.render(scene, this.cam);
-    r.setRenderTarget(target);
-    r.setClearColor(this.prev, alpha);
-    r.shadowMap.enabled = shadowsEnabled;
+    renderer.shadowMap.enabled = false;
+    renderer.setRenderTarget(this.rt);
+    renderer.setClearColor(this.clear, 1);
+    renderer.clear();
+    renderer.render(scene, this.cam);
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(this.prev, alpha);
+    renderer.shadowMap.enabled = shadowsEnabled;
     scene.background = bg;
     scene.fog = fog;
     scene.fogNode = fogNode;
