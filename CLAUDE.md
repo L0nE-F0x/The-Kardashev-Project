@@ -740,7 +740,7 @@ icons), nor tried the graphics-card switch on Windows: ask. SPEC §32 ends with 
 next things to pick from when they ask for more polish.
 **Versions (the user, 2026-11-11):** keep bumping small versions while the game is being perfected; v1.0.0 only when
 they start the Steam page. Nobody else has the game, so there are no other players' saves or installs to protect.
-They test Windows themselves (dual boot); there is no Mac, so macOS stays unverified.
+They test Windows themselves (dual boot), and a friend has run it there (2026-12-06); there is no Mac, so macOS stays unverified.
 Then, when they are fully happy with the game: their playthrough (Settings → Gameplay → Playtest notes, J to note;
 Data → Log), the retune from the log and v1.0.0 (SPEC §21–22), and Steam prep (SPEC §27: controller and Steam Deck, a demo, the store page, an
 Electron/Steamworks wrapper if Tauri can't do the overlay). Later: Type II as an Act VI that continues a finished save
@@ -767,8 +767,9 @@ Electron/Steamworks wrapper if Tauri can't do the overlay). Later: Type II as an
   user's full playthrough, then the retune and v1.0.0. Known numbers to watch in the retune: Act I's long wait for
   Bit-2 (~415 days with nothing to research), Act II now 3.8–5 years (the bot stopped falling into the export trap),
   Act IV's bot reaches its Heat Wall on the stage-3 limit rather than the full checklist.
-- The Windows and macOS installers build in CI but have never been launched on a real machine (in-app updates and
-  the `save_file` command there are untested too; CI also signs the .deb, untested). The user can test Windows. The Linux AppImage runs on the dev machine (Omarchy/Arch,
+- Windows: a friend of the user's ran the game on Windows and it worked fine (the user, 2026-12-06); in-app updates
+  and saving files there have not been tried on purpose. macOS: the installer builds in CI but has never been launched
+  on a real machine (there is no Mac). CI also signs the .deb, untested. The Linux AppImage runs on the dev machine (Omarchy/Arch,
   installed to ~/Applications with a launcher entry).
 - Leftovers from the phone days that still work and were left alone: the HUD's compact CSS for short or narrow
   windows, touch input, the safe-area variables. Prune only with a look at the Steam Deck.
