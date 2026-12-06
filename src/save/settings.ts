@@ -36,6 +36,8 @@ export interface Settings {
   sfx: number;
   /** The sound of the place under the music: wind, birds, rain, the halls' hum. */
   ambience: number;
+  /** The advisors and Bit speaking their lines (0 = text only). */
+  voice: number;
   muteInBackground: boolean;
   // accessibility
   /** Text font: smooth Atkinson Hyperlegible (default), or the system's own. */
@@ -86,6 +88,7 @@ export function defaultSettings(): Settings {
     music: 0.6,
     sfx: 0.8,
     ambience: 0.7,
+    voice: 0.9,
     muteInBackground: true,
     textFont: 'clean',
     colorblind: 'off',
@@ -128,7 +131,7 @@ export function loadSettings(): Settings {
     const s = out as unknown as Settings;
     const unit = (v: number, d: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : d);
     s.uiScale = Math.max(0.75, Math.min(2, s.uiScale || 1));
-    for (const k of ['master', 'music', 'sfx', 'ambience'] as const) if (k in s) (s as unknown as Record<string, number>)[k] = unit((s as unknown as Record<string, number>)[k], (base as unknown as Record<string, number>)[k]);
+    for (const k of ['master', 'music', 'sfx', 'ambience', 'voice'] as const) if (k in s) (s as unknown as Record<string, number>)[k] = unit((s as unknown as Record<string, number>)[k], (base as unknown as Record<string, number>)[k]);
     s.autosaveSec = Math.max(5, Math.min(600, s.autosaveSec || base.autosaveSec));
     if (!['auto', 'high', 'medium', 'low'].includes(s.quality3d)) s.quality3d = base.quality3d;
     if (!['off', 'deutan', 'tritan'].includes(s.colorblind)) s.colorblind = base.colorblind;

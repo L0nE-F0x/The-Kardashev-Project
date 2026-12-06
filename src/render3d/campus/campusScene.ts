@@ -1693,7 +1693,10 @@ export class CampusScene implements Scene3D {
       const lines = campusLines(who, g.view?.act ?? 1);
       const k = (LINE_INDEX.get(who) ?? Math.floor(noise(who.length + 0.5, 5.5, 3) * lines.length));
       LINE_INDEX.set(who, k + 1);
-      if (lines.length) g.toast(lines[k % lines.length], 'info', who);
+      if (lines.length) {
+        g.toast(lines[k % lines.length], 'info', who);
+        g.speak(who, lines[k % lines.length]);
+      }
       void ADVISORS;
       return;
     }

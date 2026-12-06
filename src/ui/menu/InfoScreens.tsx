@@ -71,7 +71,7 @@ export function Credits() {
         <li>three.js, Preact, Vite and Tauri — the open-source tools underneath.</li>
         <li>Nikolai Kardashev and Carl Sagan — for the scale that gives the game its goal.</li>
       </ul>
-      <p class="small muted">The people, trees and rocks were modelled with Meshy; the rest of the world, the interface art and the sound are generated in code. Companies, people and events are fictional; the geography and physics are real.</p>
+      <p class="small muted">The people, trees and rocks were modelled with Meshy, and the voices designed with ElevenLabs; the rest of the world, the interface art, the music and the sound effects are generated in code. Companies, people and events are fictional; the geography and physics are real.</p>
     </Window>
   );
 }

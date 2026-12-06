@@ -43,6 +43,8 @@ import { audioRunning, resumeAudio, setVolumes, suspendAudio, unlockOnGesture, o
 import { musicUnlocked, playMusic, setMusicMood, type Track } from '../audio/music';
 import { ambienceForScene, restartAmbience, setAmbience } from '../audio/ambience';
 import { installUiSounds } from '../audio/ui';
+import { speak as speakLine } from '../audio/voice';
+import { REGION_OF_SITE } from '../audio/voiceKey';
 import { checkAppUpdate, gpuStatus, keepGpu, restartApp, setGpuPreference } from '../platform/platform';
 import type { AppUpdate, AppUpdateStatus, GpuStatus } from '../platform/platform';
 import { kardashev } from '../sim/model';
@@ -54,7 +56,7 @@ import { campusMoment, type MomentMemo } from './moments';
 import type { TourDirector } from './tour';
 import { ACHIEVEMENT_BY_ID, TEAM_TO_MEET, earned } from '../content/achievements';
 import { achievements, saveAchievements } from '../save/achievements';
-import { segmentsLit } from '../sim/systemView';
+import { bitForm, segmentsLit } from '../sim/systemView';
 import { EVENT_BY_ID } from '../content/events';
 
 export type Selection = { kind: 'site'; id: string } | { kind: 'region'; id: RegionId } | null;
@@ -205,7 +207,7 @@ export class Game {
   ) {
     migrateLegacySave();
     applyCssSettings(this.settings);
-    setVolumes({ master: this.settings.master, music: this.settings.music, sfx: this.settings.sfx, ambience: this.settings.ambience });
+    setVolumes({ master: this.settings.master, music: this.settings.music, sfx: this.settings.sfx, ambience: this.settings.ambience, voice: this.settings.voice });
     installUiSounds();
     document.addEventListener('visibilitychange', () => this.onVisibility());
     window.addEventListener('pagehide', () => this.save());
@@ -1320,7 +1322,7 @@ export class Game {
       (this.stage.getScene() as { weatherSettingsChanged?: () => void } | null)?.weatherSettingsChanged?.();
     }
     applyCssSettings(this.settings);
-    setVolumes({ master: this.settings.master, music: this.settings.music, sfx: this.settings.sfx, ambience: this.settings.ambience });
+    setVolumes({ master: this.settings.master, music: this.settings.music, sfx: this.settings.sfx, ambience: this.settings.ambience, voice: this.settings.voice });
     this.notify();
   }
 
@@ -1990,6 +1992,15 @@ export class Game {
     saveAchievements();
     this.toast(`🏆 ${a.name} — ${a.desc}`, 'good');
     sfx('achievement');
+  }
+
+  /**
+   * Say an advisor's (or Bit's) line aloud, if it was voiced (src/audio/voice.ts; silent otherwise): the company's own
+   * advisors in the accent of its home site.
+   */
+  speak(who: string, text: string): void {
+    const v = this.view;
+    void speakLine(who, text, REGION_OF_SITE[v?.company.homeSite ?? ''] ?? 'us', bitForm(v));
   }
 
   /** You said hello to an advisor (or Bit) on campus. */

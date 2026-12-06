@@ -1,0 +1,248 @@
+{
+  "$comment": "The cast: each speaker's voice is designed from a written brief with ElevenLabs Voice Design, never cloned from a real person. The company's advisors (local: true) sound like where the company is based: their designed voice serves `baseRegion`, and the other regions get the same voice with only the accent changed (Voice Remix). Lena (French, Act IV), Sol (the diplomat) and Bit (an AI) have one voice everywhere. `node tools/voice/cast.mjs audition` makes three candidates per speaker without a voiceId; `pick <id> <n>` keeps one; `remix <id> <region>` makes three accent candidates; `pick <id>.<region> <n>` keeps one. Genders and ages follow the game's own text and portraits (content/system.ts, the Meshy log, looks.ts).",
+  "designModel": "eleven_ttv_v3",
+  "speechModel": "eleven_v3",
+  "voices": {
+    "juno": {
+      "name": "Kardashev — Juno Okafor",
+      "role": "Chief Engineer",
+      "brief": "A woman in her late thirties, the chief engineer on a busy construction site, British with a light Nigerian-London accent. Warm, energetic and practical, a bright mid-range voice with a smile in it and a can-do drive: she wants it built yesterday. Quick, confident pacing, a little teasing humour. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Concrete's curing nicely. Please don't lean on it. If it hums, it works. If it screams, call me. The white hat means I get to say no to the crane. Gigawatt campuses are just very large garages, if you squint. I built a garage once. Now I build continents.",
+      "local": true,
+      "baseRegion": "uk",
+      "voiceId": "69HAvJJs40wD1x3TDptb",
+      "picked": {
+        "n": 3,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:01.256Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      },
+      "regions": {
+        "in": {
+          "voiceId": "5o28fzYZyzLf869JRAH1",
+          "picked": {
+            "n": 3,
+            "model": "remix",
+            "at": "2026-12-06T12:26:28.642Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        },
+        "us": {
+          "voiceId": "GpVdXlbW8ydQVYlEZIEj",
+          "picked": {
+            "n": 3,
+            "model": "remix",
+            "at": "2026-12-06T12:26:30.283Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        }
+      }
+    },
+    "penny": {
+      "name": "Kardashev — Penny Ruiz",
+      "role": "CFO",
+      "brief": "A woman in her mid forties, a sharp chief financial officer, General American accent. A low, smooth alto with bone-dry deadpan humour: understated, precise, never raises her voice, every joke delivered completely straight. Unhurried and crisp. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Every blinking light on this campus costs money. I've counted them. I'm walking. Walking is free. The coffee machine is the only asset that pays for itself. Our runway is fine. Please stop asking the interns. I priced a Dyson swarm. Then I lay down for a bit.",
+      "local": true,
+      "baseRegion": "us",
+      "voiceId": "A9lBJjpebZOSagiZuoUx",
+      "picked": {
+        "n": 2,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:02.932Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      },
+      "regions": {
+        "in": {
+          "voiceId": "XNlUyrNAQHUpfBFetTa3",
+          "picked": {
+            "n": 2,
+            "model": "remix",
+            "at": "2026-12-06T12:26:41.830Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        },
+        "uk": {
+          "voiceId": "pKoZ8rI2GNgpfERPyKJX",
+          "picked": {
+            "n": 1,
+            "model": "remix",
+            "at": "2026-12-06T12:26:44.144Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        }
+      }
+    },
+    "mira": {
+      "name": "Kardashev — Mira Sato",
+      "role": "Supply Chain",
+      "brief": "A woman around forty who runs a global supply chain, American accent. Quick, clipped and precise, a clear mid-to-high voice with a watchful edge: she sees the single point of failure in every plan and says so, with wry, self-aware humour about her own worrying. Brisk pacing. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "That truck's three minutes late. I'm not worried. Much. Single point of failure: the one door to the loading dock. I know where every chip on this site came from, and who touched it. Two suppliers for everything. Three if they let me. Shipping lanes, cable routes, launch windows. Same problem, bigger map.",
+      "local": true,
+      "baseRegion": "us",
+      "voiceId": "beoOzYj9Lgw2eI5psx3P",
+      "picked": {
+        "n": 3,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:04.591Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      },
+      "regions": {
+        "in": {
+          "voiceId": "f7ndN9CEdomHOJqp500I",
+          "picked": {
+            "n": 2,
+            "model": "remix",
+            "at": "2026-12-06T12:26:37.258Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        },
+        "uk": {
+          "voiceId": "K0iwrIX8jawboXfFK88r",
+          "picked": {
+            "n": 1,
+            "model": "remix",
+            "at": "2026-12-06T12:26:39.302Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        }
+      }
+    },
+    "sol": {
+      "name": "Kardashev — Sol Haddad",
+      "role": "Diplomat",
+      "brief": "A man in his mid forties, a seasoned diplomat, polished international English with a light Levantine accent. A warm, smooth, resonant baritone, charming and relaxed, the voice of someone who sees both sides and makes everyone in the room feel heard. Easy, unhurried pacing with a gentle smile. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Lovely day for a walk and a quiet word with the neighbours. The town council likes the jobs. They like the lights less. There are two sides to every story. Usually five. Every bloc wants the data centre and nobody wants the substation. Geneva runs on coffee and very long sentences.",
+      "local": false,
+      "voiceId": "EZaWyiBabNeGk77ouyz5",
+      "picked": {
+        "n": 2,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:06.266Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      }
+    },
+    "iris": {
+      "name": "Kardashev — Dr. Iris Vance",
+      "role": "Safety Lead",
+      "brief": "A woman around sixty, a scientist who leads AI safety, soft Scottish accent. Calm, measured and principled, a warm low voice with quiet authority and kindness, never alarmed, never preachy: reassuring because she has done the work. Steady, thoughtful pacing. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Evals ran clean this morning. I still read every log. Safety isn't a brake. It's the steering. I like a calm day. It means the work was done before anyone noticed. Bigger models, bigger questions. Good. The frontier moves fast. So do we, carefully.",
+      "local": true,
+      "baseRegion": "uk",
+      "voiceId": "zeZwn75xiBZ0BTjDcxuV",
+      "picked": {
+        "n": 3,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:08.305Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      },
+      "regions": {
+        "in": {
+          "voiceId": "pnOZrn39ZSlpYKrpgxb9",
+          "picked": {
+            "n": 1,
+            "model": "remix",
+            "at": "2026-12-06T12:26:25.057Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        },
+        "us": {
+          "voiceId": "vUkSOecMS4idx0c4w6zE",
+          "picked": {
+            "n": 1,
+            "model": "remix",
+            "at": "2026-12-06T12:26:26.699Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        }
+      }
+    },
+    "kip": {
+      "name": "Kardashev — Kip Lindqvist",
+      "role": "Launch & Space",
+      "brief": "A man in his late twenties who runs rocket launches, General American accent. Bright, boyish and boundlessly enthusiastic, a light tenor that speeds up when he gets excited about space, a relentless optimist with a grin you can hear. Lively pacing. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Look up! No, further. That's where we're going. Every launch I still count down out loud. Don't tell anyone. The Moon has the best parking on Earth. Well. Off it. Asteroids are just mines that come to you, eventually.",
+      "local": true,
+      "baseRegion": "us",
+      "voiceId": "kg3A3FBfo3Ckhj9XMSdm",
+      "picked": {
+        "n": 2,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:09.951Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      },
+      "regions": {
+        "in": {
+          "voiceId": "KDzYowDS6zmqtoYcSR1R",
+          "picked": {
+            "n": 2,
+            "model": "remix",
+            "at": "2026-12-06T12:26:33.735Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        },
+        "uk": {
+          "voiceId": "3K323uRFXgJKjPgV13HF",
+          "picked": {
+            "n": 2,
+            "model": "remix",
+            "at": "2026-12-06T12:26:35.618Z",
+            "kind": "remix of the designed voice (accent only)"
+          }
+        }
+      }
+    },
+    "lena": {
+      "name": "Kardashev — Dr. Lena Moreau",
+      "role": "Fusion",
+      "brief": "A woman in her mid fifties, a fusion physicist with thirty years in the field, French, speaking fluent English with a light French accent. Dry, wry and exact, allergic to hype but openly delighted by good data: a clear, slightly husky mid-range voice. Measured pacing that brightens when she talks about the physics. Natural and conversational, close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Thirty years of fusion is thirty years away. Not any more. I trust data, not press releases. This plant has lovely data. A tokamak is a doughnut that wants very badly to be a star.",
+      "local": false,
+      "voiceId": "sSpkmb7960sO1DTlwKKw",
+      "picked": {
+        "n": 3,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:19:11.649Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      }
+    },
+    "bit": {
+      "name": "Kardashev — Bit",
+      "role": "Your AI (one voice that grows with it)",
+      "brief": "A friendly artificial intelligence whose voice listeners genuinely cannot place as male or female: an androgynous, ageless young voice, speaking at the height where a soft light tenor and a low alto meet, with a light, open, slightly breathy tone rather than a deep chest voice. Bright, earnest and endlessly curious, gentle, with little rises of excitement. Perfectly clear diction, no regional accent, warm and human rather than robotic, with a faint clean, polished quality that hints it is not a person. Close microphone, clean studio recording, no theatrical exaggeration.",
+      "sample": "Hello, world! I'm Bit. I don't know anything yet, but I'm very excited to learn. I counted the cooling fans. There are a lot. I like them. Hello! I was just checking the racks. They say hi. Does this mean I get a bigger brain?",
+      "local": false,
+      "voiceId": "0vYAwbqEgbCzWmpvHVJd",
+      "picked": {
+        "n": 1,
+        "model": "eleven_ttv_v3",
+        "at": "2026-12-06T12:20:48.381Z",
+        "kind": "designed (ElevenLabs Voice Design), not a clone"
+      }
+    }
+  },
+  "regions": {
+    "us": {
+      "label": "American",
+      "sites": [
+        "bay-area",
+        "n-virginia"
+      ],
+      "accent": "a natural General American accent"
+    },
+    "uk": {
+      "label": "British",
+      "sites": [
+        "london"
+      ],
+      "accent": "a natural London accent, British English"
+    },
+    "in": {
+      "label": "Indian English",
+      "sites": [
+        "bengaluru"
+      ],
+      "accent": "a natural, light Indian English accent, as an educated professional from Bengaluru speaks"
+    }
+  }
+}

@@ -6,3 +6,6 @@ dist-desktop
 *.log
 .vite
 tools/raw/
+
+# ElevenLabs casting candidates and raw takes (tools/voice/cast.mjs): local only
+audio-src/

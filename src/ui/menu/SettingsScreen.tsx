@@ -235,6 +235,7 @@ function Audio() {
         }}
       />
       <Slider label="Ambience" hint="The sound of the place: wind, birds, rain, the halls." value={st.ambience} onChange={(v) => game.updateSettings({ ambience: v })} />
+      <Slider label="Voices" hint="The advisors and Bit speaking their lines. All the way down: text only." value={st.voice} onChange={(v) => game.updateSettings({ voice: v })} />
       <Toggle label="Mute in the background" hint="Silence when you switch tabs or apps." value={st.muteInBackground} onChange={(v) => game.updateSettings({ muteInBackground: v })} />
     </>
   );

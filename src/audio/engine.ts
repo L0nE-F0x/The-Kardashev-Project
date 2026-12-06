@@ -1,7 +1,7 @@
 /**
  * The shared WebAudio mix, created lazily on first use:
  *
- *   sfx · music (ducked under stings, a touch of air) · ambience ── each a dry input and two sends
+ *   sfx · music (ducked under stings and speech, a touch of air) · ambience · voice ── each a dry input and two sends
  *        dry ─────────────────────────────────────┐
  *        reverb send → hall (a generated impulse) ─┤→ sub filter → glue compressor → limiter → ceiling → master → out
  *        delay send → ping-pong, tempo-synced ─────┘
@@ -18,6 +18,8 @@ export interface Volumes {
   sfx: number;
   music: number;
   ambience: number;
+  /** The advisors' and Bit's spoken lines (src/audio/voice.ts). */
+  voice: number;
 }
 
 /** A mix bus: its dry input and its sends to the shared reverb and delay. All three follow the bus's volume. */
@@ -27,7 +29,7 @@ export interface Bus {
   del: GainNode;
 }
 
-type BusName = 'sfx' | 'music' | 'amb';
+type BusName = 'sfx' | 'music' | 'amb' | 'voice';
 
 interface Graph {
   ctx: AudioContext;
@@ -41,7 +43,9 @@ interface Graph {
 
 // Bus levels at a full slider. Calibrated by measurement (the offline renders in the QA harness): with every slider
 // at 100% the music sits near −16 LUFS and the limiter idles; the default sliders land it near −22.
-const TRIM = { sfx: 0.62, music: 0.84, amb: 0.5 };
+// Voice lines are mastered at −18 LUFS (tools/voice/voice.mjs): at the default sliders they sit ~3 dB over the music,
+// which `duckMusic` takes down another 6 dB while someone speaks.
+const TRIM = { sfx: 0.62, music: 0.84, amb: 0.5, voice: 1 };
 /** After the limiter: takes back the make-up gain browsers' compressors add, leaving ~1.5 dB under full scale. */
 const POST = 0.82;
 const CEILING = 0.84;
@@ -52,7 +56,7 @@ let live: Graph | null = null;
 /** The graph in use: the live one, or an offline render's while `renderOffline` runs. */
 let g: Graph | null = null;
 let offline = false;
-const volumes: Volumes = { master: 0.8, sfx: 0.8, music: 0.6, ambience: 0.7 };
+const volumes: Volumes = { master: 0.8, sfx: 0.8, music: 0.6, ambience: 0.7, voice: 0.9 };
 let suspendedByApp = false;
 let delayTime = 0.5;
 
@@ -231,7 +235,7 @@ function build(ctx: AudioContext): Graph {
     };
     return { dry: mk(ducked ? air : mix), rev: mk(revIn), del: mk(delIn) };
   };
-  return { ctx, master, buses: { sfx: bus(false), music: bus(true), amb: bus(false) }, duck, delays: [dl, dr], echoGates: [delOut, cross, fb] };
+  return { ctx, master, buses: { sfx: bus(false), music: bus(true), amb: bus(false), voice: bus(false) }, duck, delays: [dl, dr], echoGates: [delOut, cross, fb] };
 }
 
 /** Why the sound could not start (the audio device refused), if currently failing; and who wants to hear about it. */
@@ -396,7 +400,7 @@ function applyVolumes(tau = 0.025) {
   const t = g.ctx.currentTime;
   const set = (p: AudioParam, v: number) => (tau ? p.setTargetAtTime(v, t, tau) : p.setValueAtTime(v, t));
   set(g.master.gain, volumes.master);
-  for (const [name, v] of [['sfx', volumes.sfx * TRIM.sfx], ['music', volumes.music * TRIM.music], ['amb', volumes.ambience * TRIM.amb]] as const) {
+  for (const [name, v] of [['sfx', volumes.sfx * TRIM.sfx], ['music', volumes.music * TRIM.music], ['amb', volumes.ambience * TRIM.amb], ['voice', volumes.voice * TRIM.voice]] as const) {
     set(g.buses[name].dry.gain, v);
     set(g.buses[name].rev.gain, v);
     set(g.buses[name].del.gain, v);

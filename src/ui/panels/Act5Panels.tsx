@@ -1012,7 +1012,7 @@ function Credits({ onDone }: { onDone: () => void }) {
         <p class="small">…with Ade Bello, Tobias Lund, Marisol “Dusty” Vega, Chorus, Apex, Weft, Sapling, and every partner CEO and delegate who argued with you.</p>
         <h4>Thanks to</h4>
         <p class="small">Natural Earth for the map data · the typefaces Atkinson Hyperlegible Next, Saira, Inter, Caveat, Permanent Marker, Special Elite, Share Tech Mono and Playfair Display · three.js, Preact, Vite and Tauri · Nikolai Kardashev and Carl Sagan, for the scale.</p>
-        <p class="small muted">The people, trees and rocks were modelled with Meshy; the rest of the world, the interface art and the sound are generated in code. Companies, people and events are fictional; the geography and physics are real.</p>
+        <p class="small muted">The people, trees and rocks were modelled with Meshy, and the voices designed with ElevenLabs; the rest of the world, the interface art, the music and the sound effects are generated in code. Companies, people and events are fictional; the geography and physics are real.</p>
         <h2 style={{ marginTop: '40px' }}>Thank you for playing.</h2>
       </div>
       <div class="ending-hint small muted">click to continue</div>
