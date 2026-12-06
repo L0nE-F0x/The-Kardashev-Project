@@ -1,7 +1,7 @@
 {
   "name": "kardashev-project",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A cozy-but-real 3D management sim about the AI boom: guide Earth up the Kardashev scale.",
   "author": "Lone Fox <contact@ame-apexforge.org>",
   "homepage": "https://thekardashevproject.netlify.app",

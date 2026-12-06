@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0 — Small Talk (2026-12-06)
+The team speaks. And underneath, the whole 3D world is drawn by a new renderer.
+
+- **Click someone on a campus and you hear them.** Juno, Penny, Mira, Sol, Iris, Kip, Lena and Bit now say their campus lines aloud as well as in writing. Each has a voice of their own, designed for the character from a written description (with ElevenLabs; no real person's voice was copied). The music dips while someone speaks.
+- **They sound like where you're based.** Start in the Bay Area or Northern Virginia and your team sounds American; in London, British; in Bengaluru, Indian English: the same people, in the accent of the city that hired them. Sol the diplomat and Lena, from Provence, keep their own voices everywhere. Bit sounds like neither a man nor a woman, and the older it gets, the more room there is around its voice.
+- **A Voices slider** in Settings → Audio sets how loud they are; all the way down, the lines are text only, as before.
+- **A new renderer.** The world, the globe, space and the faces are drawn with WebGPU where your graphics card supports it (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS) and with WebGL 2 everywhere else. The game checks at start that the card really shows WebGPU's frames and falls back by itself if it doesn't. The picture is the same as before: every act was compared with 1.0 side by side.
+- **Updates only go forward.** The desktop app took any release that differed from its own as an update, so just after a new version came out it could offer the one before. It now offers only a newer version.
+
 ## 1.0.0 — One Point Oh (2026-11-18)
 Version one. The whole game was played from the garage to the end card through its own interface, and by test players of every difficulty, founder and home site; everything that turned up is fixed.
 

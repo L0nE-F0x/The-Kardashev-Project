@@ -9,7 +9,9 @@ the game is the 3D one, shipped as the desktop app.
 the end card and the site previews are 3D renders or vector drawings (`art3d/INTERFACE.md` is the direction); the
 Classic interface look, the Pixel text font, the CRT filter and the Chiptune soundtrack are gone. Don't add pixel
 art or `image-rendering: pixelated` anywhere.
-Current build: **v1.0.0 "One Point Oh"** (the final pass: the whole campaign played on one save, in the sim and through the
+Current build: **v1.1.0 "Small Talk"** (the advisors and Bit speak their campus lines, in the accent of the home city:
+see "Voices" under Conventions; and the WebGPU renderer of the 2026-12-02 handoff, its first release) on top of
+**v1.0.0 "One Point Oh"** (the final pass: the whole campaign played on one save, in the sim and through the
 interface with real clicks, and what that found fixed: the ending's credits could not be clicked past, the tutorial's own
 recipe ended in a brownout, saves and stored data that could break the game: SPEC §40) on top of **v0.15.4 "Five Ages"** (a new soundtrack that grows with the civilisation like the interface: garage
 funk, city pop, bossa nova, interlocking mallets, a cosmic waltz, on new modelled instruments: SPEC §39) on top of **v0.15.3 "Fine Print"** (the interface combed for 1.0 by three surveyors: no bar down the title
@@ -222,6 +224,11 @@ npm test              # vitest: sim determinism, Act I bot, Act II bot (preset �
 CAMPAIGN=1 npx vitest run tests/campaign.test.ts   # the campaign matrix: difficulty × seed, founders, home sites, how
                       # cards are answered (first / last / random), event rates, rival paces, reloads: 54 campaigns,
                       # ~15 min; CAMPAIGN_DIR=… for campaign-matrix.md
+node tools/voice/voice.mjs [--only juno,bit] [--dry-run]   # speak every voiced line that is missing or changed
+                      # (ElevenLabs, at build time) → public/audio/voice/ + its index.json; prunes lines no longer in
+                      # the game. Each take is transcribed and retried if misread. `--dry-run` first: it prints the cost
+node tools/voice/cast.mjs audition|pick|remix|page   # the cast: design voices, keep one, give an advisor another
+                      # region's accent; listen at audio-src/voice/casting/index.html (gitignored)
 npm run gen:map       # rebuild src/content/generated/worldmap.bin from Natural Earth (tools/raw/)
 PLAYWRIGHT=<playwright's index.mjs> npm run gen:assets [-- logo|icons|og]
                       # re-render the 3D logo (public/logo.png; letter outlines in tools/brand/glyphs.json), the app
@@ -400,7 +407,8 @@ src/
               the rest → Documents/The Kardashev Project, no overwrites)
   save/       save.ts (5 slots + index, migrate(), export/import), settings.ts (+ applyCssSettings), guide.ts (Field Guide unlocks),
               achievements.ts (per-device achievement store: unlocked, advisors met, places visited)
-  audio/      All synthesised in WebAudio (v0.11: SPEC §29). engine.ts (the mix: sfx / music / ambience buses, each
+  audio/      Synthesised in WebAudio (v0.11: SPEC §29), except the spoken lines (voice.ts, below). engine.ts (the
+              mix: sfx / music / ambience / voice buses, each
               with a dry path and two shared sends (a generated hall, a tempo-synced echo), then sub filter → glue
               compressor → limiter → ceiling; one look-ahead timer for every sequencer; devicechange + clock-stall
               auto-rebuild so Bluetooth/USB output switches recover live; `renderOffline` for measurements),
@@ -413,7 +421,11 @@ src/
               theme, `roman()`) + arrange.ts + tracks.ts (the index of tracks/*.ts: menu, era0–4, ending; one genre
               per act), sfx.ts (layered effects in the
               music's key) + ui.ts (clicks and hover ticks on every button), ambience.ts (a living bed per place: map,
-              campus, night, rain, coast, lake, Moon, space, habitat; the 3D campus says which through `ambience()`).
+              campus, night, rain, coast, lake, Moon, space, habitat; the 3D campus says which through `ambience()`),
+              voice.ts (the spoken lines: `game.speak(who, text)` plays a line if `public/audio/voice/index.json`
+              lists it and is silent otherwise; one at a time, the music ducked under it, Bit given more hall from
+              generation 6) + voiceKey.ts (a line's file = speaker + a hash of its exact text; the home-site → accent
+              map; shared with the generator in Node, so no other imports). See "Voices" under Conventions.
               Nobody can listen in QA: measure instead (the harness and rendered WAVs lived in the session's scratchpad;
               `renderOffline` + ffmpeg `ebur128` reproduce it: music −16 LUFS at full sliders, peaks under −1.5 dBFS).
 electron/     Electron (Chromium) desktop shell (`main.mjs`, `preload.cjs`, `savefile.mjs`, `gpu.mjs`, `dev.mjs`,
@@ -561,6 +573,18 @@ tools/gen-assets.ts      brand assets + desktop icons (ICO/ICNS writers in-file)
   per-device stores (settings, Field Guide, achievements, the slot list) are read for what is whole in them
   (`tests/stores.test.ts`): nothing on disk may stop the game starting.
 - **Numbers:** real units underneath (MW, FLOP, $), icons/short values up front, detail in `data-tip` tooltips.
+- **Voices (2026-12-06):** the advisors and Bit speak with voices designed in ElevenLabs Voice Design from written
+  briefs (`tools/voice/cast.json`: never a clone of a real person), made at build time; nothing in the game calls an
+  AI service. The key is in `~/.config/elevenlabs/key` (never in the repo: this repo's `.env` is committed). **Accents
+  follow where the company is based** (the user's rule: "we can't have the chief engineer sounding ... British ... if
+  your company is based in the US"): Juno, Penny, Mira, Iris and Kip have a voice per home region (American: Bay Area,
+  Northern Virginia · British: London · Indian English: Bengaluru), the same person with only the accent changed
+  (Voice Remix); Sol (the diplomat), Lena (French, by her story) and Bit (an AI, neither male nor female: its voice
+  was picked by measured pitch, ~150 Hz) have one voice everywhere. A new home site needs a row in `REGION_OF_SITE`.
+  Speech is `eleven_v3`: v4 lost Bit's pitch (151 → 230 Hz) and misread "evals". Genders come from the game's own
+  text, never from names. The creator plan's 30 voice slots are nearly full (29, with Train Sim's): Act V's
+  successors need more. Nobody can listen here: the tools measure (Scribe transcripts, pitch, loudness) and the user
+  listens. Steam's AI disclosure draft (`steam/STORE_PAGE.md`) must name the voices.
 - Run `npm test` after sim changes — the Act I bot test catches balance regressions (Act I should finish in ~2–4 game years).
 
 ## Releasing
@@ -598,6 +622,8 @@ The theme song: drop an MP3 at `public/audio/theme.mp3` and the main menu plays 
 | Interface icon | a few lines in `ui/icons.ts` (shapes from `ui/iconKit.ts`, palette keys only); check `/play/icons.html` at 16 px |
 | Era music / place ambience | the score: `audio/tracks.ts` (a `TrackDef` per piece: key, tempo, sections, instruments) · beds: `audio/ambience.ts` |
 | Sound effect | a `SoundId` + its recipe in `audio/sfx.ts` (layers: transient, body, tail), then `sfx(id)` where it happens |
+| A voiced line / more of the game voiced | a source in `SOURCES` (`tools/voice/voice.mjs`), `game.speak(who, text)` where the text is shown, then run the tool (`--dry-run` first); a misread word gets a respelling in `SAY`; `tests/voice.test.ts` |
+| A new voice | a brief in `tools/voice/cast.json`, `cast.mjs audition <id>`, listen, `pick <id> <n>`; a company advisor also needs `remix <id> <regions>` + picks and a place in `LOCAL_SPEAKERS` (`audio/voiceKey.ts`) |
 | People (models, clips, a working day) | `render3d/models.ts` (PEOPLE, TOWNSFOLK), `render3d/campus/people.ts` + `paths.ts`; `tests/render3d-people.test.ts` |
 | Campus behaviour, traffic | `render3d/campus/life.ts`, `vehicles.ts` |
 | A tree, bush or cactus kind | a builder in `render3d/campus/trees.ts` (`treeGeometry`: near and far, `VARIANTS`); where it grows: `BACKDROPS` in `ground.ts` |
@@ -648,7 +674,7 @@ Migrated the entire 3D renderer from legacy `WebGLRenderer` + raw GLSL to Three.
 - **Complete shader, sprite, clipping & tool migration:** Migrated all 47 custom shader files across `campus/`, `campus/sets/`, `globe/`, `orbit/`, `space/`, `system/`, `models.ts`, `pieces.ts`, `portraits/`, `landing/globe3d.ts`, `render/endcard.ts`, and `tools/brand/` (`icon.ts`, `logo.ts`), plus all 16 particle systems (instanced billboard sprites) and TSL plane/cut clipping (`withCutPlane`). Zero legacy WebGL/GLSL API calls (`ShaderMaterial`, `onBeforeCompile`, `WebGLRenderer`, `clippingPlanes`, `PointsMaterial`, etc.) remain in `src/` or `tools/`.
 - **Electron, safety probes & capture fixes:** Added Linux Vulkan Electron switches in `electron/gpu.mjs` (`--ozone-platform=x11` when `DISPLAY` is present + `--use-angle=vulkan` + `Vulkan` feature so Wayland doesn't hit `wayland_surface_factory.cc` transparent-window incompatibility; opt-outs via `KP_WAYLAND=1` / `KP_NO_VULKAN=1` and pure-Wayland fallback, plus discrete-GPU unit tests); added a 4×4 WebGPU canvas-present probe + compatibility-adapter retry in `quality.ts` (`probeGpuInfo()`, shared by `Stage3D`, `portraits/studio.ts`, and `landing/globe3d.ts`) so drivers with blank WebGPU canvas compositing automatically fall back to hardware WebGL 2; fixed same-frame `Stage3D.capture()` (`Post.render()` advances `nodeFrame.frameId` on duplicate-frame renders so Photo Mode and End Card captures never read empty freshly-resized targets).
 - **Verification:** `tsc --noEmit` (0 errors), `vitest run` (27 passed | 1 skipped, 156 passed | 7 skipped incl. `tests/desktop-shell.test.ts` and `tests/gpu-probe.test.ts`), both `vite build` + `KP_TARGET=site vite build` (0 warnings), full visual parity vs WebGL2 baselines across Acts I–V + portraits + landing globe on hardware WebGPU (AMD RADV) and WebGL 2 fallback (RTX 5070 Ti), Electron 45.3.4 app smoke (RADV WebGPU + `KP_NO_VULKAN=1` WebGL 2), all QA suites (`floorcheck`, `doorcheck`, `feetcheck`, `bumpcheck`, full 5-act `fullplay.js` with 0 issues, `/play/lab.html`, brand tools, multi-scene disposal stress test), and live 3-mode verification of the canvas-present probe + same-frame `Stage3D.capture()`.
-- **Next manual check on real desktop:** Verify Electron on a real Wayland/X11 NVIDIA desktop session (outside headless Ozone, where NVIDIA 615.78.08 headless Vulkan hit Chromium's `VulkanImageBacking` blank-canvas bug and auto-fell back cleanly to hardware WebGL 2 via the probe).
+- **Checked on a real desktop (2026-12-06, before v1.1.0):** the packaged AppImage on the desktop machine (RTX 5070 Ti, Hyprland/Wayland, `DISPLAY=:0` present) draws with WebGPU on the NVIDIA card (High preset), and the window, captured from the compositor (`grim -T <stableId>` from `hyprctl clients`), is solid and complete. Note: the window still opened as a native Wayland window (`xwayland: 0`) and the log still prints "'--ozone-platform=wayland' is not compatible with Vulkan": `gpu.mjs`'s switch to X11 does not take effect in the packaged app (Ozone is chosen before `main.mjs` runs; the `ELECTRON_OZONE_PLATFORM_HINT` env or a command-line flag would be needed). Harmless on this machine; on others the WebGPU canvas-present probe is the safety net. Also fixed then: the updater offered any *different* version, so a build newer than GitHub's latest was offered the older one (`electron/version.mjs`).
 
 **SPEC §27 = the Steam ideas list** (ten proposals from 2026-11-08, not agreed yet): the reference for Steam planning.
 
