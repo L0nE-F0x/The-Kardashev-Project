@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyEngineSwitches, createGpuManager } from './gpu.mjs';
 import { writeSavedFile } from './savefile.mjs';
+import { isNewerVersion } from './version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -227,7 +228,7 @@ ipcMain.handle('kp:update-check', async () => {
   try {
     const res = await autoUpdater.checkForUpdates();
     const next = res?.updateInfo?.version;
-    if (!next || next === app.getVersion()) return null;
+    if (!next || !isNewerVersion(next, app.getVersion())) return null;
     return { version: next };
   } catch {
     return null;

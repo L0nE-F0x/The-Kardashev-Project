@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { cleanSaveName, freeSavePath, writeSavedFile } from '../electron/savefile.mjs';
+import { isNewerVersion } from '../electron/version.mjs';
 import {
   applyEngineSwitches,
   applyLinuxGpuEnv,
@@ -479,5 +480,16 @@ describe('cross-platform GPU tier detection (src/render3d/quality.ts)', () => {
     setOnStrongGpu(true);
     expect(resolveQuality('auto')).toBe('high');
     setOnStrongGpu(false);
+  });
+});
+
+describe('desktop updater (electron/version.mjs)', () => {
+  it('offers only a newer release, never the one before (GitHub can still show it just after a publish)', () => {
+    expect(isNewerVersion('1.1.0', '1.0.0')).toBe(true);
+    expect(isNewerVersion('1.0.10', '1.0.9')).toBe(true);
+    expect(isNewerVersion('2.0.0', '1.9.9')).toBe(true);
+    expect(isNewerVersion('1.0.0', '1.1.0')).toBe(false);
+    expect(isNewerVersion('1.1.0', '1.1.0')).toBe(false);
+    expect(isNewerVersion('v1.2.0', '1.1.0')).toBe(true);
   });
 });
