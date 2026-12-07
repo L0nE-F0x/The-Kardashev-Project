@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1 — Clean Start (2026-12-07)
+A fix for restarting and updating the Linux AppImage.
+
+- **Fixed: the Linux AppImage could crash when restarting** (for example after switching graphics cards in Settings → Display) or right after installing an in-game update. The old copy was unpacking itself away while the new one was still starting from inside it; the app now launches the outer AppImage cleanly with a fresh environment and hands over its single-window lock before closing.
+
 ## 1.1.0 — Small Talk (2026-12-06)
 The team speaks. And underneath, the whole 3D world is drawn by a new renderer.
 

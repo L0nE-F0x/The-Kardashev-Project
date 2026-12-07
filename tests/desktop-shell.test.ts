@@ -1,9 +1,21 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { cleanSaveName, freeSavePath, writeSavedFile } from '../electron/savefile.mjs';
 import { isNewerVersion } from '../electron/version.mjs';
+import {
+  acquireStartupLock,
+  buildRelaunchArgs,
+  cleanAppImageEnv,
+  isLinuxAppImage,
+  prepareEnvForAppImageUpdate,
+  relaunchApp,
+  resolveAppImageExecutable,
+  resolveRelaunchCwd,
+  runQuitAndInstall,
+} from '../electron/relaunch.mjs';
 import {
   applyEngineSwitches,
   applyLinuxGpuEnv,
@@ -491,5 +503,591 @@ describe('desktop updater (electron/version.mjs)', () => {
     expect(isNewerVersion('1.0.0', '1.1.0')).toBe(false);
     expect(isNewerVersion('1.1.0', '1.1.0')).toBe(false);
     expect(isNewerVersion('v1.2.0', '1.1.0')).toBe(true);
+  });
+});
+
+describe('Linux AppImage relaunch & desktop lifecycle (electron/relaunch.mjs & electron/main.mjs)', () => {
+  it('deduplicates --kp-relaunch while preserving user flags and desktop:dev arguments', () => {
+    expect(buildRelaunchArgs(['/tmp/.mount_abc/kardashev-project'])).toEqual(['--kp-relaunch']);
+    expect(
+      buildRelaunchArgs([
+        '/tmp/.mount_abc/kardashev-project',
+        '--no-sandbox',
+        '--kp-relaunch',
+        '--ozone-platform=wayland',
+        '--kp-relaunch',
+      ]),
+    ).toEqual(['--no-sandbox', '--ozone-platform=wayland', '--kp-relaunch']);
+    expect(buildRelaunchArgs(['/usr/bin/electron', '.'])).toEqual(['.', '--kp-relaunch']);
+  });
+
+  it('strips stacked /tmp/.mount_* paths, APPIMAGE_SILENT_INSTALL, and switched GPU vars without leaving empty LD_LIBRARY_PATH', () => {
+    const polluted: Record<string, string | undefined> = {
+      APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+      APPDIR: '/tmp/.mount_TheKar6UUYoN',
+      ARGV0: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+      OWD: '/home/lonefox',
+      TARGET_APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+      APPIMAGE_SILENT_INSTALL: 'true',
+      APPIMAGE_EXIT_AFTER_INSTALL: 'true',
+      APPIMAGE_EXTRACT_AND_RUN: '1',
+      PYTHONHOME: '/tmp/.mount_TheKar6UUYoN/usr',
+      LD_LIBRARY_PATH: '/tmp/.mount_TheKar6UUYoN/usr/lib:/tmp/.mount_TheKarmERazz/usr/lib:',
+      GSETTINGS_SCHEMA_DIR:
+        '/tmp/.mount_TheKar6UUYoN/usr/share/glib-2.0/schemas:/tmp/.mount_TheKarmERazz/usr/share/glib-2.0/schemas',
+      PATH: '/tmp/.mount_TheKar6UUYoN:/tmp/.mount_TheKar6UUYoN/usr/sbin:/tmp/.mount_TheKarmERazz:/usr/local/bin:/usr/bin',
+      XDG_DATA_DIRS:
+        '/tmp/.mount_TheKar6UUYoN/usr/share/:/tmp/.mount_TheKarmERazz/usr/share/:/usr/share/gnome:/usr/local/share/:/usr/share/:/usr/share/gnome:/usr/local/share/:/usr/share/',
+      DISPLAY: ':0',
+      HOME: '/home/lonefox',
+      KARDASHEV_GPU_SWITCHED: '1',
+      __NV_PRIME_RENDER_OFFLOAD: '1',
+      __GLX_VENDOR_LIBRARY_NAME: 'nvidia',
+      __VK_LAYER_NV_optimus: 'NVIDIA_only',
+    };
+
+    const cleaned = cleanAppImageEnv(polluted);
+
+    expect(cleaned.APPIMAGE).toBeUndefined();
+    expect(cleaned.APPDIR).toBeUndefined();
+    expect(cleaned.ARGV0).toBeUndefined();
+    expect(cleaned.OWD).toBeUndefined();
+    expect(cleaned.TARGET_APPIMAGE).toBeUndefined();
+    expect(cleaned.APPIMAGE_SILENT_INSTALL).toBeUndefined();
+    expect(cleaned.APPIMAGE_EXIT_AFTER_INSTALL).toBeUndefined();
+    expect(cleaned.PYTHONHOME).toBeUndefined();
+    // Keep user opt-in for FUSE-less containers so the fresh AppImage can extract itself
+    expect(cleaned.APPIMAGE_EXTRACT_AND_RUN).toBe('1');
+    // Must delete LD_LIBRARY_PATH rather than setting "" (empty segments make ld.so search cwd)
+    expect('LD_LIBRARY_PATH' in cleaned).toBe(false);
+    expect('GSETTINGS_SCHEMA_DIR' in cleaned).toBe(false);
+    expect(cleaned.PATH).toBe('/usr/local/bin:/usr/bin');
+    expect(cleaned.XDG_DATA_DIRS).toBe('/usr/share/gnome:/usr/local/share/:/usr/share/');
+    expect(cleaned.KARDASHEV_GPU_SWITCHED).toBeUndefined();
+    expect(cleaned.__NV_PRIME_RENDER_OFFLOAD).toBeUndefined();
+    expect(cleaned.__GLX_VENDOR_LIBRARY_NAME).toBeUndefined();
+    expect(cleaned.__VK_LAYER_NV_optimus).toBeUndefined();
+    expect(cleaned.DISPLAY).toBe(':0');
+
+    // User-set LD_LIBRARY_PATH and DRI_PRIME (without KARDASHEV_GPU_SWITCHED) stay intact
+    const userCustom = cleanAppImageEnv({
+      APPIMAGE: '/opt/game.AppImage',
+      APPDIR: '/tmp/appimage_extracted_abc123',
+      LD_LIBRARY_PATH: '/tmp/appimage_extracted_abc123/usr/lib:/opt/steam-runtime/lib64',
+      DRI_PRIME: '1',
+    });
+    expect(userCustom.LD_LIBRARY_PATH).toBe('/opt/steam-runtime/lib64');
+    expect(userCustom.DRI_PRIME).toBe('1');
+  });
+
+  it('detects genuine packaged Linux AppImages and ignores outer-AppImage terminal env leaks (.deb, Steam, dev)', () => {
+    // Genuine FUSE2 AppImage
+    expect(
+      isLinuxAppImage({
+        platform: 'linux',
+        isPackaged: true,
+        env: {
+          APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+          APPDIR: '/tmp/.mount_TheKar6UUYoN',
+        },
+        execPath: '/tmp/.mount_TheKar6UUYoN/kardashev-project',
+      }),
+    ).toBe(true);
+
+    // Genuine --appimage-extract-and-run
+    expect(
+      isLinuxAppImage({
+        platform: 'linux',
+        isPackaged: true,
+        env: {
+          APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+          APPDIR: '/tmp/appimage_extracted_99aa11',
+        },
+        execPath: '/tmp/appimage_extracted_99aa11/kardashev-project',
+      }),
+    ).toBe(true);
+
+    // desktop:dev launched from inside Antigravity.AppImage terminal
+    expect(
+      isLinuxAppImage({
+        platform: 'linux',
+        isPackaged: false,
+        env: {
+          APPIMAGE: '/home/lonefox/Applications/Antigravity.AppImage',
+          APPDIR: '/tmp/.mount_Antigr123456',
+        },
+        execPath: '/home/lonefox/Projects/Kardashev Project/node_modules/electron/dist/electron',
+      }),
+    ).toBe(false);
+
+    // Packaged .deb or unpacked Steam build launched from inside Antigravity.AppImage terminal
+    for (const execPath of [
+      '/opt/The Kardashev Project/kardashev-project',
+      '/home/lonefox/.local/share/Steam/steamapps/common/The Kardashev Project/kardashev-project',
+    ]) {
+      expect(
+        isLinuxAppImage({
+          platform: 'linux',
+          isPackaged: true,
+          env: {
+            APPIMAGE: '/home/lonefox/Applications/Antigravity.AppImage',
+            APPDIR: '/tmp/.mount_Antigr123456',
+          },
+          execPath,
+          argv: [execPath],
+        }),
+      ).toBe(false);
+    }
+
+    // Non-Linux platforms never take the Linux AppImage path
+    for (const platform of ['win32', 'darwin'] as const) {
+      expect(
+        isLinuxAppImage({
+          platform,
+          isPackaged: true,
+          env: { APPIMAGE: '/Applications/TheKardashevProject.AppImage' },
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it('spawns outer $APPIMAGE detached with clean env, OWD cwd, and lock release on packaged Linux AppImage', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-appimage-unit-'));
+    try {
+      const outerAppImage = path.join(tmpDir, 'TheKardashevProject.AppImage');
+      const owdDir = path.join(tmpDir, 'launch-cwd');
+      fs.mkdirSync(owdDir);
+      fs.writeFileSync(outerAppImage, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+      const events: string[] = [];
+      const app = {
+        isPackaged: true,
+        releaseSingleInstanceLock: vi.fn(() => events.push('releaseLock')),
+        relaunch: vi.fn(() => events.push('app.relaunch')),
+        exit: vi.fn((code?: number) => events.push(`app.exit(${code})`)),
+      };
+      const child = {
+        pid: 42424,
+        on: vi.fn(),
+        unref: vi.fn(() => events.push('child.unref')),
+      };
+      const spawnFn = vi.fn(() => {
+        events.push('spawn');
+        return child;
+      });
+
+      const res = relaunchApp(app, {
+        platform: 'linux',
+        isPackaged: true,
+        execPath: '/tmp/.mount_TheKar6UUYoN/kardashev-project',
+        argv: ['/tmp/.mount_TheKar6UUYoN/kardashev-project', '--no-sandbox', '--kp-relaunch'],
+        env: {
+          APPIMAGE: outerAppImage,
+          APPDIR: '/tmp/.mount_TheKar6UUYoN',
+          OWD: owdDir,
+          APPIMAGE_SILENT_INSTALL: 'true',
+          LD_LIBRARY_PATH: '/tmp/.mount_TheKar6UUYoN/usr/lib',
+          DISPLAY: ':0',
+        },
+        spawnFn,
+      });
+
+      expect(res.mode).toBe('appimage');
+      expect(events).toEqual(['releaseLock', 'spawn', 'child.unref', 'app.exit(0)']);
+      expect(app.relaunch).not.toHaveBeenCalled();
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+      expect(spawnFn).toHaveBeenCalledWith(
+        outerAppImage,
+        ['--no-sandbox', '--kp-relaunch'],
+        expect.objectContaining({
+          detached: true,
+          stdio: 'ignore',
+          cwd: owdDir,
+        }),
+      );
+      const passedEnv = (spawnFn.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }])[2].env;
+      expect(passedEnv.APPIMAGE).toBeUndefined();
+      expect(passedEnv.APPDIR).toBeUndefined();
+      expect(passedEnv.APPIMAGE_SILENT_INSTALL).toBeUndefined();
+      expect('LD_LIBRARY_PATH' in passedEnv).toBe(false);
+      expect(passedEnv.DISPLAY).toBe(':0');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('survives immediate FUSE mount teardown by launching outer $APPIMAGE in a real child process', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-unmount-race-'));
+    try {
+      const dyingMount = path.join(tmpDir, '.mount_TheKarDying');
+      const freshMount = path.join(tmpDir, '.mount_TheKarFresh');
+      const owdDir = path.join(tmpDir, 'user-home');
+      const reportFile = path.join(tmpDir, 'child-report.json');
+      const outerAppImage = path.join(tmpDir, 'TheKardashevProject.AppImage');
+
+      fs.mkdirSync(dyingMount, { recursive: true });
+      fs.mkdirSync(owdDir, { recursive: true });
+      fs.writeFileSync(path.join(dyingMount, 'kardashev-project'), '#!/bin/sh\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(dyingMount, 'icudtl.dat'), 'OLD_DYING_MOUNT_ICU');
+
+      // Outer $APPIMAGE script waits 80ms (until after parent deletes `.mount_TheKarDying`),
+      // mounts its own `.mount_TheKarFresh` with `icudtl.dat`, and writes a diagnostic report.
+      const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+setTimeout(() => {
+  const fresh = ${JSON.stringify(freshMount)};
+  fs.mkdirSync(fresh, { recursive: true });
+  const icuPath = path.join(fresh, 'icudtl.dat');
+  fs.writeFileSync(icuPath, 'FRESH_ICU_DATA_OK');
+  const icu = fs.readFileSync(icuPath, 'utf8');
+  fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({
+    argv: process.argv.slice(2),
+    cwd: process.cwd(),
+    icu,
+    oldMountExists: fs.existsSync(${JSON.stringify(dyingMount)}),
+    hasSilentInstall: 'APPIMAGE_SILENT_INSTALL' in process.env,
+    hasAppDir: 'APPDIR' in process.env,
+    hasLdLibraryPath: 'LD_LIBRARY_PATH' in process.env,
+    path: process.env.PATH || '',
+  }));
+}, 80);
+`;
+      fs.writeFileSync(outerAppImage, script, { mode: 0o755 });
+
+      const app = {
+        isPackaged: true,
+        releaseSingleInstanceLock: vi.fn(),
+        relaunch: vi.fn(),
+        exit: vi.fn(() => {
+          // Simulate FUSE mount vanishing the instant app.exit(0) runs
+          fs.rmSync(dyingMount, { recursive: true, force: true });
+        }),
+      };
+
+      const res = relaunchApp(app, {
+        platform: 'linux',
+        isPackaged: true,
+        execPath: path.join(dyingMount, 'kardashev-project'),
+        argv: [path.join(dyingMount, 'kardashev-project'), '--foo=bar', '--kp-relaunch'],
+        cwdFn: () => dyingMount,
+        env: {
+          PATH: `${dyingMount}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          LD_LIBRARY_PATH: `${dyingMount}/usr/lib`,
+          APPIMAGE: outerAppImage,
+          APPDIR: dyingMount,
+          OWD: owdDir,
+          APPIMAGE_SILENT_INSTALL: 'true',
+        },
+      });
+
+      expect(res.mode).toBe('appimage');
+      expect(fs.existsSync(dyingMount)).toBe(false);
+
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(reportFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(fs.existsSync(reportFile)).toBe(true);
+
+      const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+      expect(report.icu).toBe('FRESH_ICU_DATA_OK');
+      expect(report.oldMountExists).toBe(false);
+      expect(report.argv).toEqual(['--foo=bar', '--kp-relaunch']);
+      expect(report.cwd).toBe(owdDir);
+      expect(report.hasSilentInstall).toBe(false);
+      expect(report.hasAppDir).toBe(false);
+      expect(report.hasLdLibraryPath).toBe(false);
+      expect(report.path).not.toContain('.mount_TheKarDying');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back safely to app.relaunch across missing/unexecutable $APPIMAGE, .deb, Steam, dev, Windows, and macOS', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-fallback-test-'));
+    try {
+      const nonExecAppImage = path.join(tmpDir, 'NotExecutable.AppImage');
+      fs.writeFileSync(nonExecAppImage, 'not executable', { mode: 0o644 });
+
+      expect(
+        resolveAppImageExecutable({
+          platform: 'linux',
+          isPackaged: true,
+          env: { APPIMAGE: path.join(tmpDir, 'Missing.AppImage') },
+        }),
+      ).toBeNull();
+      expect(
+        resolveAppImageExecutable({
+          platform: 'linux',
+          isPackaged: true,
+          env: { APPIMAGE: nonExecAppImage },
+        }),
+      ).toBeNull();
+      expect(
+        resolveAppImageExecutable({
+          platform: 'linux',
+          isPackaged: true,
+          env: { APPIMAGE: 'relative/TheKardashevProject.AppImage' },
+        }),
+      ).toBeNull();
+
+      // Matrix of non-AppImage / broken-AppImage cases that must all call app.relaunch + app.exit(0)
+      const cases = [
+        {
+          label: 'Linux .deb ($APPIMAGE unset)',
+          platform: 'linux' as const,
+          isPackaged: true,
+          argv: ['/opt/The Kardashev Project/kardashev-project'],
+          env: {},
+          expectedArgs: ['--kp-relaunch'],
+        },
+        {
+          label: 'Linux missing $APPIMAGE on disk',
+          platform: 'linux' as const,
+          isPackaged: true,
+          argv: ['/tmp/.mount_abc/kardashev-project', '--kp-relaunch'],
+          env: {
+            APPIMAGE: path.join(tmpDir, 'Deleted.AppImage'),
+            KARDASHEV_GPU_SWITCHED: '1',
+            DRI_PRIME: '1',
+          },
+          expectedArgs: ['--kp-relaunch'],
+        },
+        {
+          label: 'desktop:dev (!app.isPackaged)',
+          platform: 'linux' as const,
+          isPackaged: false,
+          argv: ['/usr/bin/electron', '.'],
+          env: { APPIMAGE: '/home/lonefox/Applications/Antigravity.AppImage' },
+          expectedArgs: ['.', '--kp-relaunch'],
+        },
+        {
+          label: 'Windows packaged',
+          platform: 'win32' as const,
+          isPackaged: true,
+          argv: ['C:\\Program Files\\The Kardashev Project\\The Kardashev Project.exe'],
+          env: {},
+          expectedArgs: ['--kp-relaunch'],
+        },
+        {
+          label: 'macOS packaged',
+          platform: 'darwin' as const,
+          isPackaged: true,
+          argv: ['/Applications/The Kardashev Project.app/Contents/MacOS/The Kardashev Project'],
+          env: {},
+          expectedArgs: ['--kp-relaunch'],
+        },
+      ];
+
+      for (const c of cases) {
+        const spawnFn = vi.fn();
+        const app = {
+          isPackaged: c.isPackaged,
+          releaseSingleInstanceLock: vi.fn(),
+          relaunch: vi.fn(),
+          exit: vi.fn(),
+        };
+        const env: Record<string, string | undefined> = { ...c.env };
+        const res = relaunchApp(app, {
+          platform: c.platform,
+          isPackaged: c.isPackaged,
+          argv: c.argv,
+          env,
+          spawnFn,
+          warn: () => {},
+        });
+        expect(res, c.label).toEqual({ mode: 'electron', args: c.expectedArgs });
+        expect(spawnFn, c.label).not.toHaveBeenCalled();
+        expect(app.releaseSingleInstanceLock, c.label).toHaveBeenCalledTimes(1);
+        expect(app.relaunch, c.label).toHaveBeenCalledWith({ args: c.expectedArgs });
+        expect(app.exit, c.label).toHaveBeenCalledWith(0);
+        expect(env.KARDASHEV_GPU_SWITCHED, c.label).toBeUndefined();
+      }
+
+      // Also falls back to app.relaunch if spawn returns pid: undefined (e.g. ENOEXEC / EACCES)
+      const validAppImage = path.join(tmpDir, 'Valid.AppImage');
+      fs.writeFileSync(validAppImage, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const appFallback = {
+        isPackaged: true,
+        releaseSingleInstanceLock: vi.fn(),
+        relaunch: vi.fn(),
+        exit: vi.fn(),
+      };
+      const failedSpawn = vi.fn(() => ({ pid: undefined, on: vi.fn(), unref: vi.fn() }));
+      const fallbackRes = relaunchApp(appFallback, {
+        platform: 'linux',
+        isPackaged: true,
+        argv: ['/tmp/.mount_abc/kardashev-project'],
+        env: { APPIMAGE: validAppImage },
+        spawnFn: failedSpawn,
+        warn: () => {},
+      });
+      expect(fallbackRes).toEqual({ mode: 'electron', args: ['--kp-relaunch'] });
+      expect(appFallback.relaunch).toHaveBeenCalledWith({ args: ['--kp-relaunch'] });
+      expect(appFallback.exit).toHaveBeenCalledWith(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never picks a dying /tmp/.mount_* directory as spawn cwd', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-cwd-test-'));
+    try {
+      const mountDir = path.join(tmpDir, '.mount_Dying');
+      const homeDir = path.join(tmpDir, 'home');
+      fs.mkdirSync(mountDir);
+      fs.mkdirSync(homeDir);
+
+      expect(
+        resolveRelaunchCwd({
+          env: { APPDIR: mountDir, OWD: mountDir },
+          cwdFn: () => mountDir,
+          homedirFn: () => homeDir,
+        }),
+      ).toBe(homeDir);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('acquires single-instance lock on both fresh and --kp-relaunch starts while quitting true duplicates', () => {
+    // 1. Fresh launch acquires lock and strips APPIMAGE_SILENT_INSTALL
+    const env1: Record<string, string | undefined> = { APPIMAGE_SILENT_INSTALL: 'true' };
+    const app1 = { requestSingleInstanceLock: vi.fn(() => true), quit: vi.fn() };
+    expect(acquireStartupLock(app1, { argv: ['/app'], env: env1 })).toEqual({
+      shouldContinue: true,
+      hasLock: true,
+      isRelaunch: false,
+      allowMulti: false,
+    });
+    expect(app1.requestSingleInstanceLock).toHaveBeenCalledTimes(1);
+    expect(app1.quit).not.toHaveBeenCalled();
+    expect(env1.APPIMAGE_SILENT_INSTALL).toBeUndefined();
+
+    // 2. Accidental duplicate launch without --kp-relaunch quits immediately
+    const appDup = { requestSingleInstanceLock: vi.fn(() => false), quit: vi.fn() };
+    expect(acquireStartupLock(appDup, { argv: ['/app'], env: {} })).toEqual({
+      shouldContinue: false,
+      hasLock: false,
+      isRelaunch: false,
+      allowMulti: false,
+    });
+    expect(appDup.quit).toHaveBeenCalledTimes(1);
+
+    // 3. Relaunched instance (--kp-relaunch) requests and holds the lock
+    const appRelaunch = { requestSingleInstanceLock: vi.fn(() => true), quit: vi.fn() };
+    expect(acquireStartupLock(appRelaunch, { argv: ['/app', '--kp-relaunch'], env: {} })).toEqual({
+      shouldContinue: true,
+      hasLock: true,
+      isRelaunch: true,
+      allowMulti: false,
+    });
+    expect(appRelaunch.requestSingleInstanceLock).toHaveBeenCalledTimes(1);
+    expect(appRelaunch.quit).not.toHaveBeenCalled();
+
+    // 4. Relaunched instance where parent is still releasing lock stays alive instead of quitting
+    const appRelaunchRace = { requestSingleInstanceLock: vi.fn(() => false), quit: vi.fn() };
+    expect(acquireStartupLock(appRelaunchRace, { argv: ['/app', '--kp-relaunch'], env: {} })).toEqual({
+      shouldContinue: true,
+      hasLock: false,
+      isRelaunch: true,
+      allowMulti: false,
+    });
+    expect(appRelaunchRace.quit).not.toHaveBeenCalled();
+  });
+
+  it('releases single-instance lock and cleans stale mount env before quitAndInstall, restoring state on failure', () => {
+    const order: string[] = [];
+    const env: Record<string, string | undefined> = {
+      APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+      APPDIR: '/tmp/.mount_TheKarmERazz',
+      LD_LIBRARY_PATH: '/tmp/.mount_TheKarmERazz/usr/lib',
+      PATH: '/tmp/.mount_TheKarmERazz:/usr/bin',
+    };
+    let envDuringInstall: Record<string, string | undefined> = {};
+
+    const app = {
+      isPackaged: true,
+      releaseSingleInstanceLock: vi.fn(() => order.push('releaseLock')),
+      requestSingleInstanceLock: vi.fn(() => {
+        order.push('reacquireLock');
+        return true;
+      }),
+    };
+    const updater = Object.assign(new EventEmitter(), {
+      quitAndInstall: vi.fn(() => {
+        order.push('quitAndInstall');
+        envDuringInstall = { ...env };
+      }),
+    });
+
+    const okRes = runQuitAndInstall({
+      app,
+      autoUpdater: updater,
+      platform: 'linux',
+      isPackaged: true,
+      env,
+      execPath: '/tmp/.mount_TheKarmERazz/kardashev-project',
+    });
+
+    expect(okRes).toEqual({ ok: true, error: null });
+    expect(order).toEqual(['releaseLock', 'quitAndInstall']);
+    // AppImageUpdater.doInstall requires process.env.APPIMAGE, without stale mount paths
+    expect(envDuringInstall.APPIMAGE).toBe('/home/lonefox/Applications/TheKardashevProject.AppImage');
+    expect(envDuringInstall.APPDIR).toBeUndefined();
+    expect('LD_LIBRARY_PATH' in envDuringInstall).toBe(false);
+    expect(envDuringInstall.PATH).toBe('/usr/bin');
+
+    // Failure path: BaseUpdater.install emits 'error' via dispatchError without throwing
+    const failEnv: Record<string, string | undefined> = {
+      APPIMAGE: '/home/lonefox/Applications/TheKardashevProject.AppImage',
+      APPDIR: '/tmp/.mount_TheKarmERazz',
+      LD_LIBRARY_PATH: '/tmp/.mount_TheKarmERazz/usr/lib',
+    };
+    const failUpdater = Object.assign(new EventEmitter(), {
+      quitAndInstall: vi.fn(() => {
+        failUpdater.emit('error', new Error('EACCES: cannot unlink AppImage'));
+      }),
+    });
+    const failApp = {
+      isPackaged: true,
+      releaseSingleInstanceLock: vi.fn(),
+      requestSingleInstanceLock: vi.fn(() => true),
+    };
+
+    const failRes = runQuitAndInstall({
+      app: failApp,
+      autoUpdater: failUpdater,
+      platform: 'linux',
+      isPackaged: true,
+      env: failEnv,
+      execPath: '/tmp/.mount_TheKarmERazz/kardashev-project',
+    });
+
+    expect(failRes.ok).toBe(false);
+    expect(String((failRes.error as Error)?.message)).toContain('EACCES');
+    expect(failApp.requestSingleInstanceLock).toHaveBeenCalledTimes(1);
+    expect(failEnv.APPDIR).toBe('/tmp/.mount_TheKarmERazz');
+    expect(failEnv.LD_LIBRARY_PATH).toBe('/tmp/.mount_TheKarmERazz/usr/lib');
+
+    // Direct helper check for prepareEnvForAppImageUpdate
+    const prepEnv: Record<string, string | undefined> = {
+      APPIMAGE: '/opt/kp.AppImage',
+      APPDIR: '/tmp/.mount_old',
+      LD_LIBRARY_PATH: '/tmp/.mount_old/usr/lib',
+    };
+    prepareEnvForAppImageUpdate(prepEnv);
+    expect(prepEnv.APPIMAGE).toBe('/opt/kp.AppImage');
+    expect(prepEnv.APPDIR).toBeUndefined();
+    expect('LD_LIBRARY_PATH' in prepEnv).toBe(false);
+  });
+
+  it('wires relaunchApp, acquireStartupLock, and runQuitAndInstall into electron/main.mjs', () => {
+    const mainSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../electron/main.mjs'), 'utf8');
+    expect(mainSrc).toMatch(/acquireStartupLock\s*\(/);
+    expect(mainSrc).toMatch(/relaunchApp\s*\(/);
+    expect(mainSrc).toMatch(/runQuitAndInstall\s*\(/);
+    expect(mainSrc).not.toMatch(/app\.relaunch\s*\(/);
   });
 });

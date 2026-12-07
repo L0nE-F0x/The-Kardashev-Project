@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyEngineSwitches, createGpuManager } from './gpu.mjs';
+import { acquireStartupLock, isLinuxAppImage, relaunchApp, runQuitAndInstall } from './relaunch.mjs';
 import { writeSavedFile } from './savefile.mjs';
 import { isNewerVersion } from './version.mjs';
 
@@ -27,9 +28,13 @@ const isSteam =
   Boolean(process.env.SteamAppId || process.env.STEAM_APPID || process.env.SteamGameId) ||
   fs.existsSync(path.join(path.dirname(process.execPath), 'steam_appid.txt'));
 
+const startupLock = acquireStartupLock(app, { argv: process.argv, env: process.env });
+
 // ── Engine switches (must run before `app.whenReady()` spawns the GPU and audio processes) ────────────────
 const gpu = createGpuManager(app.getPath('userData'));
-gpu.applyAtStart(app);
+if (startupLock.shouldContinue) {
+  gpu.applyAtStart(app);
+}
 applyEngineSwitches(app.commandLine, { platform: process.platform, env: process.env, isSteam });
 
 protocol.registerSchemesAsPrivileged([
@@ -44,11 +49,6 @@ protocol.registerSchemesAsPrivileged([
     },
   },
 ]);
-
-const isRelaunch = process.argv.includes('--kp-relaunch') || process.env.KP_MULTI_INSTANCE === '1';
-if (!isRelaunch && !app.requestSingleInstanceLock()) {
-  app.quit();
-}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -176,9 +176,13 @@ ipcMain.handle('kp:quit', () => {
 });
 
 ipcMain.handle('kp:restart', () => {
-  const cleanArgs = process.argv.slice(1).filter((a) => a !== '--kp-relaunch');
-  app.relaunch({ args: [...cleanArgs, '--kp-relaunch'] });
-  app.exit(0);
+  relaunchApp(app, {
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    argv: process.argv,
+    env: process.env,
+    execPath: process.execPath,
+  });
 });
 
 ipcMain.handle('kp:toggle-fullscreen', (event) => {
@@ -198,6 +202,16 @@ ipcMain.handle('kp:gpu-keep', () => gpu.keep());
 let updaterReady = null;
 let updateInstalling = false;
 
+function canUseAppImageUpdater() {
+  return isLinuxAppImage({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    env: process.env,
+    execPath: process.execPath,
+    argv: process.argv,
+  });
+}
+
 async function getAutoUpdater() {
   if (isSteam || !app.isPackaged) return null;
   if (updaterReady) return updaterReady;
@@ -209,6 +223,12 @@ async function getAutoUpdater() {
     autoUpdater.autoInstallOnAppQuit = false;
     // Builds are not Authenticode-signed yet; SHA-512 against latest*.yml still verifies integrity.
     if ('verifyUpdateCodeSignature' in autoUpdater) autoUpdater.verifyUpdateCodeSignature = false;
+    autoUpdater.on('error', () => {
+      /* surfaced via checkForUpdates / downloadUpdate promises and runQuitAndInstall */
+    });
+    autoUpdater.on('appimage-filename-updated', (filepath) => {
+      if (typeof filepath === 'string' && filepath) process.env.APPIMAGE = filepath;
+    });
     autoUpdater.on('download-progress', (info) => {
       const fraction = typeof info?.percent === 'number' ? Math.max(0, Math.min(1, info.percent / 100)) : null;
       mainWindow?.webContents.send('kp:update-status', { phase: 'downloading', fraction });
@@ -221,10 +241,10 @@ async function getAutoUpdater() {
 }
 
 ipcMain.handle('kp:update-check', async () => {
+  // On Linux, electron-updater only self-updates AppImages ($APPIMAGE set), not system .deb packages.
+  if (process.platform === 'linux' && !canUseAppImageUpdater()) return null;
   const autoUpdater = await getAutoUpdater();
   if (!autoUpdater) return null;
-  // On Linux, electron-updater only self-updates AppImages ($APPIMAGE set), not system .deb packages.
-  if (process.platform === 'linux' && !process.env.APPIMAGE) return null;
   try {
     const res = await autoUpdater.checkForUpdates();
     const next = res?.updateInfo?.version;
@@ -237,6 +257,9 @@ ipcMain.handle('kp:update-check', async () => {
 
 ipcMain.handle('kp:update-install', async () => {
   if (updateInstalling) return;
+  if (process.platform === 'linux' && !canUseAppImageUpdater()) {
+    throw new Error('Updates are unavailable in this build.');
+  }
   const autoUpdater = await getAutoUpdater();
   if (!autoUpdater) throw new Error('Updates are unavailable in this build.');
   updateInstalling = true;
@@ -246,7 +269,22 @@ ipcMain.handle('kp:update-install', async () => {
     mainWindow?.webContents.send('kp:update-status', { phase: 'installing' });
     // Let the renderer flush any final UI frame before replacing and restarting the app.
     setTimeout(() => {
-      autoUpdater.quitAndInstall(false, true);
+      const res = runQuitAndInstall({
+        app,
+        autoUpdater,
+        platform: process.platform,
+        isPackaged: app.isPackaged,
+        env: process.env,
+        execPath: process.execPath,
+        argv: process.argv,
+      });
+      if (!res.ok) {
+        updateInstalling = false;
+        mainWindow?.webContents.send('kp:update-status', {
+          phase: 'failed',
+          reason: String(res.error?.message ?? res.error ?? 'Could not install update.'),
+        });
+      }
     }, 150);
   } catch (err) {
     updateInstalling = false;
@@ -255,51 +293,56 @@ ipcMain.handle('kp:update-install', async () => {
 });
 
 // ── Boot & custom protocol ────────────────────────────────────────────────────────────────────────────────
-app.whenReady().then(() => {
-  protocol.handle('app', async (req) => {
-    try {
-      const u = new URL(req.url);
-      let rel = decodeURIComponent(u.pathname);
-      if (rel.endsWith('/')) rel += 'index.html';
-      const filePath = path.resolve(DIST_DIR, '.' + rel);
-      if (filePath !== DIST_DIR && !filePath.startsWith(DIST_DIR + path.sep)) {
-        return new Response('Forbidden', { status: 403 });
-      }
-      const data = await fs.promises.readFile(filePath);
-      const mime = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-      const range = req.headers.get('range');
-      if (range && range.startsWith('bytes=')) {
-        const [s, e] = range.slice(6).split('-');
-        const start = Number.parseInt(s, 10) || 0;
-        const end = e ? Math.min(data.byteLength - 1, Number.parseInt(e, 10)) : data.byteLength - 1;
-        if (start >= 0 && start <= end && end < data.byteLength) {
-          return new Response(data.subarray(start, end + 1), {
-            status: 206,
-            headers: {
-              'Content-Type': mime,
-              'Accept-Ranges': 'bytes',
-              'Content-Range': `bytes ${start}-${end}/${data.byteLength}`,
-              'Content-Length': String(end - start + 1),
-            },
-          });
-        }
-      }
-      return new Response(data, {
-        status: 200,
-        headers: {
-          'Content-Type': mime,
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(data.byteLength),
-        },
-      });
-    } catch {
-      return new Response('Not found', { status: 404 });
+if (startupLock.shouldContinue) {
+  app.whenReady().then(() => {
+    if (!startupLock.hasLock && !startupLock.allowMulti) {
+      app.requestSingleInstanceLock();
     }
-  });
+    protocol.handle('app', async (req) => {
+      try {
+        const u = new URL(req.url);
+        let rel = decodeURIComponent(u.pathname);
+        if (rel.endsWith('/')) rel += 'index.html';
+        const filePath = path.resolve(DIST_DIR, '.' + rel);
+        if (filePath !== DIST_DIR && !filePath.startsWith(DIST_DIR + path.sep)) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const data = await fs.promises.readFile(filePath);
+        const mime = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+        const range = req.headers.get('range');
+        if (range && range.startsWith('bytes=')) {
+          const [s, e] = range.slice(6).split('-');
+          const start = Number.parseInt(s, 10) || 0;
+          const end = e ? Math.min(data.byteLength - 1, Number.parseInt(e, 10)) : data.byteLength - 1;
+          if (start >= 0 && start <= end && end < data.byteLength) {
+            return new Response(data.subarray(start, end + 1), {
+              status: 206,
+              headers: {
+                'Content-Type': mime,
+                'Accept-Ranges': 'bytes',
+                'Content-Range': `bytes ${start}-${end}/${data.byteLength}`,
+                'Content-Length': String(end - start + 1),
+              },
+            });
+          }
+        }
+        return new Response(data, {
+          status: 200,
+          headers: {
+            'Content-Type': mime,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(data.byteLength),
+          },
+        });
+      } catch {
+        return new Response('Not found', { status: 404 });
+      }
+    });
 
-  createWindow();
+    createWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
